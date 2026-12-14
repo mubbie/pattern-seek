@@ -9,18 +9,25 @@ As the project evolves, I'll add more features, improve the code, tests, and doc
 ## Supported files
 
 Search plain text files, including CSV, logs, source code and Markdown. Each
-line is searched as text; CSV fields are not parsed individually. Files are
-streamed in bounded memory rather than read wholly into RAM. Non-regular files
-(such as FIFOs and devices) are skipped automatically during directory walks and
-rejected if passed directly, and binary files are skipped with a one-line notice
-on `stderr`. UTF-8, UTF-16, UTF-32 and Latin-1 encodings are supported; if an
-ASCII-prefixed file encounters invalid UTF-8 bytes later in the stream,
-Pattern-Seek falls back to Latin-1 for the remainder of the file (with a notice
-on `stderr`) and tolerates stray NUL or corrupt bytes without aborting the
-search. Convert PDFs, Word documents and spreadsheets to text before searching.
-Directory searches recurse into subdirectories without following directory
-symlinks, and unreadable files or directories are reported as errors rather than
-silently ignored.
+line is searched as text; CSV fields are not parsed individually. File input is
+streamed in chunks rather than read wholly into RAM, while per-file matches are
+held in memory before being emitted (so very match-dense files still use memory
+proportional to their match count). Lines are split consistently using universal
+newlines (`\r\n`, `\r`, `\n`) across all encodings; other control or Unicode
+separators (such as `\v`, `\f`, or `U+2028`) are not treated as line breaks.
+Single lines larger than the 4 MiB scan window (2M characters for UTF-16/UTF-32)
+are scanned in overlapping windows, and individual matches longer than ~3/4 of
+that window (~3 MiB / ~1.5M characters) are not reported in full. Non-regular
+files (such as FIFOs and devices) are skipped automatically during directory
+walks and rejected if passed directly, and binary files are skipped with a
+one-line notice on `stderr`. UTF-8, UTF-16, UTF-32 and Latin-1 encodings are
+supported; if an ASCII-prefixed file encounters invalid UTF-8 bytes later in the
+stream, Pattern-Seek falls back to Latin-1 for the remainder of the file (with a
+notice on `stderr`) and tolerates stray NUL or corrupt bytes without aborting
+the search. Convert PDFs, Word documents and spreadsheets to text before
+searching. Directory searches recurse into subdirectories without following
+directory symlinks, and unreadable files or directories are reported as errors
+rather than silently ignored.
 
 ## Features
 
@@ -98,7 +105,7 @@ pattern-seek "**/*.txt"
 # Search recursively in a directory
 pattern-seek /path/to/directory/
 
-# Search a large directory across 4 worker processes
+# Search multiple files or a large directory across 4 worker processes
 pattern-seek -j 4 /path/to/directory/
 
 # Show help
@@ -109,7 +116,11 @@ In multi-file and directory searches, only files with matches or errors are
 printed (per-file "No matches found" lines are omitted); if no file produces a
 match or error, a single `No matches found.` line is printed and the command
 exits with status `1`. Skipped binary files and runtime encoding fallbacks are
-reported as one-line notices on `stderr`.
+reported as one-line notices on `stderr`. Passing `-j 4` (or up to your CPU
+core count) parallelizes multi-file searches using size-capped batches so both
+large directories of small files and sets of multi-megabyte files scale across
+cores while keeping parent memory low; single-file and small-directory searches
+run in-process without spawning workers.
 
 ### Command-line Options
 
@@ -187,8 +198,8 @@ Each version has its own dedicated change log file. You can see the change log f
 
 #### Changes in the next release
 
-- Stream files in bounded memory (including classic Mac CR-only files and >4 MiB lines with capped context snippets and full after-context).
-- Add parallel multi-file search via `-j` / `--workers` with prompt Ctrl-C and broken-pipe shutdown.
+- Stream file input in chunks (holding per-file matches in memory), split lines consistently with universal newlines (`\r\n`, `\r`, `\n`), and scan >4 MiB lines in overlapping windows with preserved lookbehind context, capped context snippets, and full after-context (individual matches longer than ~3/4 of the window are not reported in full).
+- Add parallel multi-file search via `-j` / `--workers` with size-bounded batching, compact worker IPC, and clean Ctrl-C / broken-pipe shutdown.
 - Support recursive `**` glob patterns and report unreadable directories/files as errors instead of skipping them silently.
 - Remove per-file "No matches found" noise in multi-file CLI output (printing a single `No matches found.` only when nothing matched).
 - Improve encoding detection (UTF-8, UTF-16 with or without BOM including CJK, UTF-32, Latin-1 with late fallback on UTF-8 decode errors), keep searching past stray NUL bytes after initial text detection, and print one-line `stderr` notices when skipping binary files or falling back to Latin-1.
