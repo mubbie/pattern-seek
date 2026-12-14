@@ -73,6 +73,83 @@ def test_crlf_and_mac_cr_line_endings(tmp_path: Path, monkeypatch):
     assert matches[0]["context_after"] == ["third line"]
 
 
+def test_universal_newlines_consistent_across_chunk_and_encoding_paths(
+    tmp_path: Path, monkeypatch
+):
+    prog = b"".join(b"\rDownloading %d%%" % i for i in range(100)) * 60
+    cr_20k = b"".join(b"line %d\r" % i for i in range(20000))
+    cases = [
+        ("progress_lf", b"start\n" + prog + b"\nfoo@example.com\n", 6003, 0),
+        (
+            "progress_lf_small",
+            b"start\n" + prog[:5000] + b"\nfoo@example.com\n",
+            318,
+            0,
+        ),
+        (
+            "stray_cr_long",
+            b"a\n" + (b"x" * 70000) + b"\r" + (b"y" * 70000) + b"\nfoo@example.com\n",
+            4,
+            0,
+        ),
+        (
+            "stray_cr_short",
+            b"a\n" + (b"x" * 700) + b"\r" + (b"y" * 700) + b"\nfoo@example.com\n",
+            4,
+            0,
+        ),
+        ("last_line_cr", b"a\nb\nx\rfoo@example.com", 4, 0),
+        ("last_line_cr_nl", b"a\nb\nx\rfoo@example.com\n", 4, 0),
+        ("cr_then_one_lf", cr_20k + b"z\nfoo@example.com\r", 20002, 0),
+        ("cr_small_one_lf", b"l1\rl2\rl3\nfoo@example.com\r", 4, 0),
+        ("crlf_one_cr", b"l1\r\nl2\rl3\r\nfoo@example.com\r\n", 4, 0),
+        ("double_cr_before_lf", b"l1\r\r\nfoo@example.com\n", 3, 0),
+    ]
+    for name, data, exp_line, exp_start in cases:
+        p = tmp_path / name
+        p.write_bytes(data)
+        got = search_file(p, "email")
+        exp = find_pattern_matches(data.decode("utf-8"), "email")
+        assert got == exp, f"{name}: {got} != {exp}"
+        assert len(got) == 1
+        assert (got[0]["line"], got[0]["start"]) == (exp_line, exp_start)
+
+    # Split CRLF across tiny chunk and window boundaries in both UTF-8 and UTF-16
+    monkeypatch.setattr(core, "_CHUNK_BYTES", 16)
+    monkeypatch.setattr(core, "_MAX_LINE_BYTES", 64)
+    monkeypatch.setattr(core, "_LINE_OVERLAP_BYTES", 16)
+    for pad in range(10, 22):
+        text = (
+            ("a" * pad)
+            + "\r\n"
+            + ("b" * 15)
+            + "\r\n"
+            + "mid@example.com\r\n"
+            + ("c" * 63)
+            + "\r\n"
+            + "foo@example.com\r\n"
+        )
+        for enc in ("utf-8", "utf-16"):
+            p = tmp_path / f"split_crlf_{enc}_{pad}.txt"
+            p.write_bytes(text.encode(enc))
+            got = search_file(p, "email", context_lines=1)
+            assert len(got) == 2, f"{enc} pad={pad}"
+            assert (got[0]["line"], got[0]["start"]) == (3, 0)
+            assert got[0]["context_before"] == ["b" * 15]
+            assert (got[1]["line"], got[1]["start"]) == (5, 0)
+            assert got[1]["context_before"][0].startswith("c" * 63)
+
+    # Non-CR/LF control and Unicode separators are not treated as line breaks
+    # across find_pattern_matches, UTF-8 search_file, and UTF-16 search_file.
+    ctrl_text = "a\x0bb\x0cc\u2028d\nfoo@example.com\n"
+    exp_ctrl = find_pattern_matches(ctrl_text, "email")
+    assert len(exp_ctrl) == 1 and exp_ctrl[0]["line"] == 2
+    for enc in ("utf-8", "utf-16"):
+        p = tmp_path / f"ctrl_sep_{enc}.txt"
+        p.write_bytes(ctrl_text.encode(enc))
+        assert search_file(p, "email") == exp_ctrl
+
+
 @pytest.mark.parametrize(
     "name,payload",
     [

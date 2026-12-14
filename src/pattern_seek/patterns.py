@@ -528,6 +528,18 @@ def find_candidate_line_spans(
     return spans
 
 
+def _split_universal_lines(text: str) -> List[str]:
+    """Split text on universal newlines (CRLF, CR, LF) only."""
+    if not text:
+        return []
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if text.endswith("\n"):
+        lines.pop()
+    return lines
+
+
 def find_pattern_matches(
     text: str,
     pattern_type: Union[str, List[str]],
@@ -539,6 +551,11 @@ def find_pattern_matches(
 ) -> List[Dict]:
     """
     Find all matches of the specified pattern type(s) in the text.
+
+    Splits text using universal newlines (``\\r\\n``, ``\\r``, ``\\n``) so line
+    numbers match ``search_file`` consistently across all encodings; other
+    control or Unicode separator characters (e.g. ``\\v``, ``\\f``, ``\\u2028``)
+    are not treated as line breaks.
 
     Args:
         text: The text to search in
@@ -588,7 +605,7 @@ def find_pattern_matches(
                 return []
 
     results: List[Dict] = []
-    for line_idx, line in enumerate(text.splitlines()):
+    for line_idx, line in enumerate(_split_universal_lines(text)):
         line_num = (line_idx + 1) if line_numbers else None
         line_matches = _match_line(line, compiled, line_num)
         if line_matches:

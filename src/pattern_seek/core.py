@@ -219,12 +219,6 @@ def _read_exact_or_eof(fd: int, size: int) -> Tuple[bytes, bool]:
     return (b"".join(parts), False)
 
 
-def _strip_cr_bytes(raw: bytes) -> bytes:
-    if raw.endswith(b"\r"):
-        return raw[:-1]
-    return raw
-
-
 def _truncate_context_line(
     line: str,
     max_chars: int = _MAX_CONTEXT_LINE_CHARS,
@@ -520,27 +514,26 @@ def _search_fd_bytes(
         if not buf:
             break
 
-        # Split buf into a line-aligned chunk (detecting standalone CR before
-        # falling back to bounded windowing for gigantic single lines).
+        # Split buf into a line-aligned chunk using universal newlines
+        # (\r\n, \r, \n), carrying any trailing \r across chunk boundaries so
+        # a \r\n split across reads counts as a single line break.
         is_window = False
+        window_trailing_cr = b""
         if eof:
             chunk = buf
             remainder = b""
-            if b"\n" not in chunk and b"\r" in chunk:
-                chunk = chunk.replace(b"\r", b"\n")
+            if b"\r" in chunk:
+                chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
         else:
             last_nl = buf.rfind(b"\n")
+            cr_start = last_nl + 1
             last_cr = (
-                buf.rfind(b"\r", 0, len(buf) - 1)
-                if (last_nl == -1 and len(buf) > 1)
+                buf.rfind(b"\r", cr_start, len(buf) - 1)
+                if len(buf) - 1 > cr_start
                 else -1
             )
-            while (
-                last_nl == -1
-                and last_cr == -1
-                and len(buf) < _MAX_LINE_BYTES
-                and not eof
-            ):
+            last_break = last_cr if last_cr != -1 else last_nl
+            while last_break == -1 and len(buf) < _MAX_LINE_BYTES and not eof:
                 more = os.read(fd, _CHUNK_BYTES)
                 if not more:
                     eof = True
@@ -550,29 +543,39 @@ def _search_fd_bytes(
                 nl_in_more = more.rfind(b"\n")
                 if nl_in_more != -1:
                     last_nl = prev_len + nl_in_more
+                    cr_start = last_nl + 1
+                    last_cr = (
+                        buf.rfind(b"\r", cr_start, len(buf) - 1)
+                        if len(buf) - 1 > cr_start
+                        else -1
+                    )
+                    last_break = last_cr if last_cr != -1 else last_nl
                     break
                 if len(buf) > 1:
                     cr_pos = buf.rfind(b"\r", max(0, prev_len - 1), len(buf) - 1)
                     if cr_pos != -1:
-                        last_cr = cr_pos
+                        last_break = cr_pos
                         break
 
-            if last_nl != -1:
-                chunk = buf[: last_nl + 1]
-                remainder = buf[last_nl + 1 :]
-            elif last_cr != -1:
-                chunk = buf[: last_cr + 1].replace(b"\r", b"\n")
-                remainder = buf[last_cr + 1 :]
+            if last_break != -1:
+                chunk = buf[: last_break + 1]
+                remainder = buf[last_break + 1 :]
+                if b"\r" in chunk:
+                    chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
             elif eof:
                 chunk = buf
                 remainder = b""
-                if b"\n" not in chunk and b"\r" in chunk:
-                    chunk = chunk.replace(b"\r", b"\n")
+                if b"\r" in chunk:
+                    chunk = chunk.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
             else:
                 # Single line exceeds _MAX_LINE_BYTES: process bounded window.
                 # Final split_at / remainder is chosen after scanning matches so
                 # long matches straddling the default cut are not dropped.
-                chunk = buf
+                if buf.endswith(b"\r") and len(buf) > 1:
+                    chunk = buf[:-1]
+                    window_trailing_cr = b"\r"
+                else:
+                    chunk = buf
                 remainder = b""
                 is_window = True
 
@@ -697,8 +700,7 @@ def _search_fd_bytes(
                 raw_lines = text.split("\n")
                 if chunk.endswith(b"\n"):
                     raw_lines.pop()
-                for idx, raw_line in enumerate(raw_lines):
-                    line_str = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+                for idx, line_str in enumerate(raw_lines):
                     if is_window and idx == 0:
                         window_line_str = line_str
                     cur_line = line_num + idx
@@ -726,9 +728,9 @@ def _search_fd_bytes(
                                 if bi == 0 and first_override is not None:
                                     before_local.append(first_override)
                                 else:
-                                    ln = raw_lines[bi]
-                                    ln = ln[:-1] if ln.endswith("\r") else ln
-                                    before_local.append(_truncate_context_line(ln))
+                                    before_local.append(
+                                        _truncate_context_line(raw_lines[bi])
+                                    )
                             if len(before_local) < context_lines and prev_lines:
                                 need = context_lines - len(before_local)
                                 before_local = list(prev_lines)[-need:] + before_local
@@ -736,9 +738,7 @@ def _search_fd_bytes(
                             after_local = []
                         else:
                             after_local = [
-                                _truncate_context_line(
-                                    ln[:-1] if ln.endswith("\r") else ln
-                                )
+                                _truncate_context_line(ln)
                                 for ln in raw_lines[idx + 1 : idx + 1 + context_lines]
                             ]
                         rem_after = context_lines - len(after_local)
@@ -764,9 +764,7 @@ def _search_fd_bytes(
                             if bi == 0 and first_override is not None:
                                 prev_lines.append(first_override)
                             else:
-                                ln = raw_lines[bi]
-                                ln = ln[:-1] if ln.endswith("\r") else ln
-                                prev_lines.append(_truncate_context_line(ln))
+                                prev_lines.append(_truncate_context_line(raw_lines[bi]))
                     line_num += len(raw_lines)
                     in_long_line = False
                     long_line_col_offset = 0
@@ -781,7 +779,7 @@ def _search_fd_bytes(
                         compiled,
                         earliest_discarded_char,
                     )
-                    remainder = chunk[split_at:]
+                    remainder = chunk[split_at:] + window_trailing_cr
                     new_offset = long_line_col_offset + len(
                         chunk[:split_at].decode(encoding, errors="replace")
                     )
@@ -798,10 +796,7 @@ def _search_fd_bytes(
                 for lstart, lend in spans:
                     cur_line += chunk.count(b"\n", cur_offset, lstart)
                     cur_offset = lstart
-                    raw_end = (
-                        lend - 1 if (lend > lstart and chunk[lend - 1] == 13) else lend
-                    )
-                    line_str = chunk[lstart:raw_end].decode(encoding, errors="replace")
+                    line_str = chunk[lstart:lend].decode(encoding, errors="replace")
                     if is_window and lstart == 0:
                         window_line_str = line_str
                     col_off = (
@@ -879,7 +874,7 @@ def _search_fd_bytes(
                         compiled,
                         earliest_discarded_char,
                     )
-                    remainder = chunk[split_at:]
+                    remainder = chunk[split_at:] + window_trailing_cr
                     new_offset = long_line_col_offset + len(
                         chunk[:split_at].decode(encoding, errors="replace")
                     )
@@ -913,7 +908,7 @@ def _search_fd_bytes(
                         compiled,
                         None,
                     )
-                    remainder = chunk[split_at:]
+                    remainder = chunk[split_at:] + window_trailing_cr
                     new_offset = long_line_col_offset + len(
                         chunk[:split_at].decode(encoding, errors="replace")
                     )
@@ -1213,9 +1208,11 @@ def search_file(
     """
     Search a file for patterns of the specified type(s).
 
-    Streams large files in bounded memory, skips binary files, handles UTF-8,
-    UTF-16, UTF-32, latin-1, and invalid UTF-8 without crashing, and refuses
-    to block on FIFOs or device files.
+    Streams input in bounded chunks (holding per-file matches in memory), skips
+    binary files, handles UTF-8, UTF-16, UTF-32, latin-1, and invalid UTF-8
+    without crashing, splits lines using universal newlines (``\\r\\n``,
+    ``\\r``, ``\\n``) consistently across all encodings, and refuses to block
+    on FIFOs or device files.
     """
     if context_lines < 0:
         raise ValueError("context_lines must be >= 0")
