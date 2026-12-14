@@ -414,6 +414,26 @@ def _utf8_safe_cut(buf: bytes, cut: int) -> int:
     return pos
 
 
+def _utf8_trailing_incomplete_len(buf: bytes) -> int:
+    """Return length (0-3) of an incomplete trailing UTF-8 sequence in buf."""
+    n = len(buf)
+    if n == 0 or buf[-1] < 0x80:
+        return 0
+    for back in range(1, min(4, n) + 1):
+        b = buf[n - back]
+        if (b & 0xC0) != 0x80:
+            if 0xC2 <= b <= 0xDF:
+                expected = 2
+            elif 0xE0 <= b <= 0xEF:
+                expected = 3
+            elif 0xF0 <= b <= 0xF4:
+                expected = 4
+            else:
+                return 0
+            return back if back < expected else 0
+    return 0
+
+
 def _byte_offset_for_char(
     chunk: bytes, line_str: str, target_char: int, encoding: str
 ) -> int:
@@ -571,7 +591,7 @@ def _search_fd_bytes(
         # (\r\n, \r, \n), carrying any trailing \r across chunk boundaries so
         # a \r\n split across reads counts as a single line break.
         is_window = False
-        window_trailing_cr = b""
+        window_trailing = b""
         if eof:
             chunk = buf
             remainder = b""
@@ -626,9 +646,14 @@ def _search_fd_bytes(
                 # long matches straddling the default cut are not dropped.
                 if buf.endswith(b"\r") and len(buf) > 1:
                     chunk = buf[:-1]
-                    window_trailing_cr = b"\r"
+                    window_trailing = b"\r"
                 else:
                     chunk = buf
+                if encoding == "utf-8":
+                    trim = _utf8_trailing_incomplete_len(chunk)
+                    if trim and len(chunk) > trim:
+                        window_trailing = chunk[-trim:] + window_trailing
+                        chunk = chunk[:-trim]
                 remainder = b""
                 is_window = True
 
@@ -843,7 +868,7 @@ def _search_fd_bytes(
                         compiled,
                         earliest_discarded_char,
                     )
-                    remainder = chunk[buffer_cut:] + window_trailing_cr
+                    remainder = chunk[buffer_cut:] + window_trailing
                     new_offset = long_line_col_offset + len(
                         chunk[:buffer_cut].decode(encoding, errors="replace")
                     )
@@ -948,7 +973,7 @@ def _search_fd_bytes(
                         compiled,
                         earliest_discarded_char,
                     )
-                    remainder = chunk[buffer_cut:] + window_trailing_cr
+                    remainder = chunk[buffer_cut:] + window_trailing
                     new_offset = long_line_col_offset + len(
                         chunk[:buffer_cut].decode(encoding, errors="replace")
                     )
@@ -983,7 +1008,7 @@ def _search_fd_bytes(
                         compiled,
                         None,
                     )
-                    remainder = chunk[buffer_cut:] + window_trailing_cr
+                    remainder = chunk[buffer_cut:] + window_trailing
                     new_offset = long_line_col_offset + len(
                         chunk[:buffer_cut].decode(encoding, errors="replace")
                     )

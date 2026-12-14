@@ -530,6 +530,19 @@ def test_long_line_context_after_and_length_cap(tmp_path: Path, monkeypatch):
         assert trail_match["context_before"][0] == "lead@example.com"
         assert trail_match["context_before"][1].startswith("a@b.io ")
 
+    # Multibyte UTF-8 characters crossing the end of a window must not emit
+    # stray replacement characters in context snippets or adjacent context lines.
+    utf8_mega = ("a" * 2046) + "日本語 " + ("x" * 600) + " end@example.com"
+    utf8_path = tmp_path / "ctx_utf8_split.txt"
+    utf8_path.write_bytes(
+        f"lead@example.com\n{utf8_mega}\ntrail@example.com\n".encode()
+    )
+    res = search_file(utf8_path, "email", context_lines=1)
+    assert len(res) == 3
+    assert "\ufffd" not in res[0]["context_after"][0]
+    assert "\ufffd" not in res[1]["context_line"]
+    assert "\ufffd" not in res[2]["context_before"][0]
+
 
 def test_streaming_matches_reference_in_memory_parity(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(core, "_CHUNK_BYTES", 128)
