@@ -120,7 +120,11 @@ reported as one-line notices on `stderr`. Passing `-j 4` (or up to your CPU
 core count) parallelizes multi-file searches using size-capped batches so both
 large directories of small files and sets of multi-megabyte files scale across
 cores while keeping parent memory low; single-file and small-directory searches
-run in-process without spawning workers.
+run in-process without spawning workers. Ctrl-C stops a `-j` search cleanly
+(exit status `130`, no leftover workers). When you call `iter_search_files` /
+`search_files` with workers from your own program, that clean shutdown holds if
+SIGINT is delivered to the main thread; a program whose other threads take SIGINT
+can interrupt a worker while it is starting.
 
 ### Command-line Options
 

@@ -904,6 +904,9 @@ def test_cli_sigint_with_workers_exits_promptly(tmp_path: Path):
         stderr=subprocess.PIPE,
         start_new_session=True,
         env=_subprocess_env(),
+        # A shell starts background jobs (and nohup, commands) with SIGINT ignored,
+        # and children inherit that; give the CLI the default handler a terminal would.
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
     )
     assert proc.stdout is not None
     # Wait until the first batch emits output so the worker pool is definitely active
