@@ -298,8 +298,6 @@ def _search_fd_bytes(
             if not more:
                 eof = True
                 break
-            if b"\x00" in more:
-                return []
             buf = more if not buf else (buf + more)
 
         if not buf:
@@ -319,8 +317,6 @@ def _search_fd_bytes(
                 if not more:
                     eof = True
                     break
-                if b"\x00" in more:
-                    return []
                 prev_len = len(buf)
                 buf += more
                 nl_in_more = more.rfind(b"\n")
@@ -686,12 +682,6 @@ def _search_file_compiled(
         first_payload = sample_chunk[bom_len:]
 
         if encoding in ("utf-8", "latin-1"):
-            # Check remaining bytes of first_chunk beyond _SAMPLE_BYTES for NULs
-            if (
-                len(sample_chunk) > _SAMPLE_BYTES
-                and b"\x00" in sample_chunk[_SAMPLE_BYTES:]
-            ):
-                return []
             return _search_fd_bytes(
                 fd, first_payload, eof, encoding, compiled, context_lines
             )

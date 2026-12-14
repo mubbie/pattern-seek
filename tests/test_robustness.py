@@ -121,14 +121,13 @@ def test_binary_files_are_skipped(tmp_path: Path):
     png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR user@example.com \x00\xff")
     assert search_file(png, "email") == []
 
-    # PDF-like file: >8 KiB ASCII text header followed by binary NUL stream
-    pdf_like = tmp_path / "doc.pdf"
-    pdf_like.write_bytes(
-        b"%PDF-1.7\n"
-        + (b"header line without nuls\n" * 500)
-        + b"\x00\x01\x02user@example.com\x00"
+    # Binary PDF with NUL bytes in the initial 8 KiB detection sample
+    pdf_bin = tmp_path / "doc.pdf"
+    pdf_bin.write_bytes(
+        b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"
+        + (b"1 0 obj\n<< /Length 64 >>\nstream\n\x00\x01\x02user@example.com\x00\n")
     )
-    assert search_file(pdf_like, "email") == []
+    assert search_file(pdf_bin, "email") == []
 
     # High-control-byte non-UTF-8 binary without NUL bytes
     ctrl_bin = tmp_path / "ctrl.bin"
@@ -136,6 +135,25 @@ def test_binary_files_are_skipped(tmp_path: Path):
         (b"\x01\x02\x03\x04\x05\x06\x07\x08\xff" * 200) + b"user@example.com"
     )
     assert search_file(ctrl_bin, "email") == []
+
+
+def test_stray_nul_after_sample_preserves_matches(tmp_path: Path):
+    lines = [f"line {i} user{i}@example.com\n" for i in range(10000)]
+    body = "".join(lines).encode("utf-8")
+
+    # Stray NUL inside the first 64 KiB chunk (after the 8 KiB detection sample)
+    nul_30k = tmp_path / "nul_30k.log"
+    nul_30k.write_bytes(body[:30000] + b"\x00" + body[30000:])
+    matches_30k = search_file(nul_30k, "email")
+    assert len(matches_30k) == 10000
+
+    # Stray NUL well past the first 64 KiB chunk
+    nul_200k = tmp_path / "nul_200k.log"
+    nul_200k.write_bytes(body[:200000] + b"\x00" + body[200000:])
+    matches_200k = search_file(nul_200k, "email")
+    assert len(matches_200k) == 10000
+    assert matches_200k[0]["match"] == "user0@example.com"
+    assert matches_200k[-1]["match"] == "user9999@example.com"
 
 
 def test_very_long_lines_windowing_utf8_and_utf16(tmp_path: Path, monkeypatch):
