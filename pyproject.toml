@@ -1,7 +1,7 @@
 # build a project with pyproject.toml: https://stackoverflow.com/questions/64150719/how-to-write-a-minimally-working-pyproject-toml-file-that-can-install-packages/64151860#64151860
 
 [build-system]
-requires = ["setuptools>=42", "wheel"]
+requires = ["setuptools>=77.0.0"]
 build-backend = "setuptools.build_meta"
 
 # project configuration
@@ -13,16 +13,16 @@ readme = "README.md"
 authors = [
     {name = "Mubbie Idoko", email = "midoko.dev@gmail.com"}
 ]
-license = {text = "MIT"}
-requires-python = ">=3.8"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
 classifiers = [
     "Programming Language :: Python :: 3",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
 dependencies = [
     "click>=8.0.0", # CLI lib: https://click.palletsprojects.com/en/stable/
-    "colorama>=0.4.4", # produce colored terminal text: https://pypi.org/project/colorama/
+    "colorama>=0.4.6", # produce colored terminal text: https://pypi.org/project/colorama/
 ]
 
 [project.optional-dependencies]
@@ -47,7 +47,7 @@ pythonpath = ["src"]
 
 [tool.black]
 line-length = 88
-target-version = ['py38']
+target-version = ["py310"]
 include = '\.pyi?$'
 
 [tool.isort]
