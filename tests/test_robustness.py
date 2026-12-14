@@ -820,6 +820,78 @@ def test_cli_sigint_with_workers_exits_promptly(tmp_path: Path):
     assert err_bytes == b""
 
 
+def test_shutdown_pool_immediately_does_not_close_call_queue_while_manager_runs():
+    import multiprocessing
+    import threading
+
+    ctx = multiprocessing.get_context("spawn")
+    call_queue = ctx.Queue()
+    started = threading.Event()
+    proceed = threading.Event()
+    mgr_errors = []
+
+    def fake_manager():
+        started.set()
+        proceed.wait(timeout=2.0)
+        # Simulates _ExecutorManagerThread.terminate_broken -> shutdown_workers
+        try:
+            call_queue.put_nowait(None)
+        except Exception as exc:
+            mgr_errors.append(exc)
+        finally:
+            call_queue.close()
+            call_queue.join_thread()
+
+    mgr = threading.Thread(target=fake_manager)
+    mgr.start()
+    assert started.wait(timeout=2.0)
+
+    class _FakePool:
+        def __init__(self):
+            self._processes = {}
+            self._executor_manager_thread = mgr
+            self._result_queue = None
+            self._call_queue = call_queue
+
+        def shutdown(self, wait=True, *, cancel_futures=False):
+            # Allow fake_manager to run slightly after shutdown_pool starts
+            threading.Timer(0.05, proceed.set).start()
+
+    core._shutdown_pool_immediately(_FakePool())
+    assert not mgr.is_alive()
+    assert mgr_errors == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT masking test")
+def test_parallel_worker_spawn_masks_sigint_and_restores(tmp_path: Path, monkeypatch):
+    import concurrent.futures
+
+    for i in range(40):
+        (tmp_path / f"f_{i:02d}.txt").write_text(
+            f"line {i} u{i}@example.com\n", encoding="utf-8"
+        )
+
+    observed_blocked = []
+    real_submit = concurrent.futures.ProcessPoolExecutor.submit
+
+    def spy_submit(self, fn, *args, **kwargs):
+        procs = getattr(self, "_processes", None)
+        if procs is None or len(procs) < self._max_workers:
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+            observed_blocked.append(signal.SIGINT in mask)
+        return real_submit(self, fn, *args, **kwargs)
+
+    monkeypatch.setattr(concurrent.futures.ProcessPoolExecutor, "submit", spy_submit)
+
+    was_blocked = signal.SIGINT in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    results = search_files(tmp_path, "email", workers=2)
+    assert len(results) == 40
+    assert observed_blocked
+    assert all(observed_blocked)
+    now_blocked = signal.SIGINT in signal.pthread_sigmask(signal.SIG_BLOCK, set())
+    assert now_blocked == was_blocked
+
+
 def test_validation_errors():
     with pytest.raises(ValueError, match="context_lines"):
         search_file("dummy.txt", "email", context_lines=-1)

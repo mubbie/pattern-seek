@@ -1,5 +1,6 @@
 import codecs
 import concurrent.futures
+import contextlib
 import glob
 import os
 import pickle
@@ -1382,6 +1383,11 @@ def _init_worker(
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (AttributeError, ValueError, OSError):
         pass
+    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIGINT"):
+        try:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+        except OSError:
+            pass
     _WORKER_COMPILED = compile_search(
         pattern_types,
         text_pattern=text_pattern,
@@ -1392,56 +1398,125 @@ def _init_worker(
     _WORKER_COLORED = colored
 
 
+@contextlib.contextmanager
+def _block_sigint_for_spawn() -> Iterator[None]:
+    """
+    Block SIGINT while spawning workers so children inherit it masked without
+    dropping a Ctrl-C delivered to the parent process.
+    """
+    if hasattr(signal, "pthread_sigmask") and hasattr(signal, "SIGINT"):
+        try:
+            prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+        except OSError:
+            yield
+            return
+        try:
+            yield
+        finally:
+            if signal.SIGINT not in prev_mask:
+                try:
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+                except OSError:
+                    pass
+        return
+
+    if not hasattr(signal, "SIGINT") or not hasattr(signal, "SIG_IGN"):
+        yield
+        return
+    try:
+        prev = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (AttributeError, ValueError, OSError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            signal.signal(signal.SIGINT, prev)
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def _ensure_resource_tracker_running() -> None:
+    """
+    Pre-start multiprocessing's resource_tracker on POSIX before masking SIGINT.
+
+    On Python 3.10, ResourceTracker.ensure_running() unconditionally unblocks
+    SIGINT in its finally block, which would otherwise clear a caller's SIG_BLOCK
+    mask right before the first worker spawns.
+    """
+    if not hasattr(signal, "pthread_sigmask"):
+        return
+    try:
+        from multiprocessing import resource_tracker
+
+        resource_tracker.ensure_running()
+    except Exception:
+        pass
+
+
 def _shutdown_pool_immediately(
     pool: concurrent.futures.ProcessPoolExecutor,
 ) -> None:
     """Cancel queued work and terminate worker processes promptly on interrupt."""
-    procs_map = getattr(pool, "_processes", None)
-    procs = list(procs_map.values()) if isinstance(procs_map, dict) else []
-    mgr = getattr(pool, "_executor_manager_thread", None)
-    result_queue = getattr(pool, "_result_queue", None)
-    call_queue = getattr(pool, "_call_queue", None)
+    with _block_sigint_for_spawn():
+        procs_map = getattr(pool, "_processes", None)
+        procs = list(procs_map.values()) if isinstance(procs_map, dict) else []
+        mgr = getattr(pool, "_executor_manager_thread", None)
+        mgr_procs = getattr(mgr, "processes", None)
+        if isinstance(mgr_procs, dict):
+            seen = {id(p) for p in procs}
+            for p in list(mgr_procs.values()):
+                if id(p) not in seen:
+                    procs.append(p)
+                    seen.add(id(p))
+        result_queue = getattr(pool, "_result_queue", None)
+        call_queue = getattr(pool, "_call_queue", None)
 
-    if hasattr(pool, "terminate_workers"):
-        try:
-            pool.terminate_workers()
-        except Exception:
-            pass
-    pool.shutdown(wait=False, cancel_futures=True)
-
-    for proc in procs:
-        try:
-            if proc.is_alive():
-                proc.terminate()
-        except OSError:
-            pass
-    for proc in procs:
-        try:
-            proc.join(timeout=0.5)
-            if proc.is_alive():
-                proc.kill()
-                proc.join(timeout=0.2)
-        except OSError:
-            pass
-
-    # Close the parent's copy of result_queue._writer so the manager thread
-    # blocked in result_reader.recv() on a partial write receives EOF instead
-    # of deadlocking during interpreter shutdown (_python_exit).
-    if result_queue is not None:
-        writer = getattr(result_queue, "_writer", None)
-        if writer is not None:
+        # Prevent call_queue's feeder thread from blocking manager exit without
+        # closing call_queue while the manager thread may still put sentinels.
+        if call_queue is not None:
             try:
-                writer.close()
-            except OSError:
+                call_queue.cancel_join_thread()
+            except (OSError, ValueError):
                 pass
-    if call_queue is not None:
-        try:
-            call_queue.cancel_join_thread()
-            call_queue.close()
-        except OSError:
-            pass
-    if mgr is not None and mgr.is_alive():
-        mgr.join(timeout=1.0)
+
+        if hasattr(pool, "terminate_workers"):
+            try:
+                pool.terminate_workers()
+            except Exception:
+                pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+        for proc in procs:
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+            except (OSError, ValueError):
+                pass
+        for proc in procs:
+            try:
+                proc.join(timeout=0.5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join(timeout=0.2)
+            except (OSError, ValueError):
+                pass
+
+        # Close the parent's copy of result_queue._writer so the manager thread
+        # blocked in result_reader.recv() on a partial write receives EOF
+        # instead of deadlocking during interpreter shutdown (_python_exit).
+        if result_queue is not None:
+            writer = getattr(result_queue, "_writer", None)
+            if writer is not None:
+                try:
+                    writer.close()
+                except (OSError, ValueError):
+                    pass
+
+        if mgr is not None and mgr.is_alive():
+            mgr.join(timeout=1.0)
 
 
 def _worker_search_batch(
@@ -1631,25 +1706,31 @@ def _run_parallel_batches(
     pool: Optional[concurrent.futures.ProcessPoolExecutor] = None
     interrupted = False
 
-    def _ensure_pool() -> concurrent.futures.ProcessPoolExecutor:
+    def _submit(batch: List[Tuple[str, bool]]) -> None:
         nonlocal pool
         if pool is None:
-            pool = concurrent.futures.ProcessPoolExecutor(
-                max_workers=workers,
-                initializer=_init_worker,
-                initargs=(
-                    compiled.pattern_types,
-                    compiled.text_pattern,
-                    compiled.case_sensitive,
-                    compiled.whole_word,
-                    context_lines,
-                    colored,
-                ),
-            )
-        return pool
-
-    def _submit(batch: List[Tuple[str, bool]]) -> None:
-        in_flight.append(_ensure_pool().submit(worker_fn, batch))
+            _ensure_resource_tracker_running()
+            with _block_sigint_for_spawn():
+                pool = concurrent.futures.ProcessPoolExecutor(
+                    max_workers=workers,
+                    initializer=_init_worker,
+                    initargs=(
+                        compiled.pattern_types,
+                        compiled.text_pattern,
+                        compiled.case_sensitive,
+                        compiled.whole_word,
+                        context_lines,
+                        colored,
+                    ),
+                )
+                in_flight.append(pool.submit(worker_fn, batch))
+            return
+        procs = getattr(pool, "_processes", None)
+        if procs is None or len(procs) < workers:
+            with _block_sigint_for_spawn():
+                in_flight.append(pool.submit(worker_fn, batch))
+        else:
+            in_flight.append(pool.submit(worker_fn, batch))
 
     def _drain_ready() -> Iterator[Any]:
         while in_flight and in_flight[0].done():
