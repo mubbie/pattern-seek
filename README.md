@@ -10,12 +10,17 @@ As the project evolves, I'll add more features, improve the code, tests, and doc
 
 Search plain text files, including CSV, logs, source code and Markdown. Each
 line is searched as text; CSV fields are not parsed individually. Files are
-streamed in bounded memory rather than read wholly into RAM, and binary or
-non-regular files (such as FIFOs and devices) are skipped automatically. UTF-8,
-UTF-16, UTF-32 and Latin-1 encodings are supported, and invalid UTF-8 bytes are
-tolerated without aborting the search. Convert PDFs, Word documents and
-spreadsheets to text before searching. A directory search includes nested files
-without following directory symlinks.
+streamed in bounded memory rather than read wholly into RAM. Non-regular files
+(such as FIFOs and devices) are skipped automatically during directory walks and
+rejected if passed directly, and binary files are skipped with a one-line notice
+on `stderr`. UTF-8, UTF-16, UTF-32 and Latin-1 encodings are supported; if an
+ASCII-prefixed file encounters invalid UTF-8 bytes later in the stream,
+Pattern-Seek falls back to Latin-1 for the remainder of the file (with a notice
+on `stderr`) and tolerates stray NUL or corrupt bytes without aborting the
+search. Convert PDFs, Word documents and spreadsheets to text before searching.
+Directory searches recurse into subdirectories without following directory
+symlinks, and unreadable files or directories are reported as errors rather than
+silently ignored.
 
 ## Features
 
@@ -28,7 +33,7 @@ without following directory symlinks.
 - **Regular text search**: Find any text string with customizable options
   - Case-sensitive matching
   - Whole word matching
-- **Multi-file/directory search**: Search across individual files, multiple files, directories, or with wildcards
+- **Multi-file/directory search**: Search across individual files, multiple files, directories, recursive `**` glob patterns, or parallel worker processes (`-j` / `--workers`)
 - **Context display**: Show surrounding lines for each match
 - **Colored output**: Highlight matches with color coding
 - **Flexible CLI**: User-friendly command-line interface
@@ -87,12 +92,24 @@ pattern-seek file1.txt file2.txt
 # Search all Python files in current directory
 pattern-seek *.py
 
+# Search recursively with ** glob patterns
+pattern-seek "**/*.txt"
+
 # Search recursively in a directory
 pattern-seek /path/to/directory/
+
+# Search a large directory across 4 worker processes
+pattern-seek -j 4 /path/to/directory/
 
 # Show help
 pattern-seek --help
 ```
+
+In multi-file and directory searches, only files with matches or errors are
+printed (per-file "No matches found" lines are omitted); if no file produces a
+match or error, a single `No matches found.` line is printed and the command
+exits with status `1`. Skipped binary files and runtime encoding fallbacks are
+reported as one-line notices on `stderr`.
 
 ### Command-line Options
 
@@ -166,7 +183,16 @@ You can see the development plan and features planned for future versions in the
 
 ### Change Log
 
-Each version has its own dedicated change log file. You can see the change log for the latest version in the [change-log/v0.1.0.md](./change-log/v0.1.0.md) file.
+Each version has its own dedicated change log file. You can see the change log for the latest released version in the [change-log/v0.1.0.md](./change-log/v0.1.0.md) file.
+
+#### Changes in the next release
+
+- Stream files in bounded memory (including classic Mac CR-only files and >4 MiB lines with capped context snippets and full after-context).
+- Add parallel multi-file search via `-j` / `--workers` with prompt Ctrl-C and broken-pipe shutdown.
+- Support recursive `**` glob patterns and report unreadable directories/files as errors instead of skipping them silently.
+- Remove per-file "No matches found" noise in multi-file CLI output (printing a single `No matches found.` only when nothing matched).
+- Improve encoding detection (UTF-8, UTF-16 with or without BOM including CJK, UTF-32, Latin-1 with late fallback on UTF-8 decode errors), keep searching past stray NUL bytes after initial text detection, and print one-line `stderr` notices when skipping binary files or falling back to Latin-1.
+- Harden built-in regex patterns against ReDoS and improve precision for emails, URLs (preserving commas, pipes, balanced `()`/`[]`/`{}`, and dotted path initialisms while trimming trailing sentence punctuation), dates (ASCII digits), GUIDs, and IPv6 zone identifiers.
 
 ## Feedback
 
