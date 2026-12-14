@@ -141,14 +141,25 @@ def _match_line(
     col_offset: int = 0,
     active_types: Optional[Sequence[str]] = None,
     ip_flags: int = _IP_FLAG_V4 | _IP_FLAG_V6,
+    scan_start: int = 0,
+    scan_starts: Optional[Dict[str, int]] = None,
 ) -> List[Dict]:
     """Run compiled patterns against a single decoded line with cheap guards."""
     matches: List[Dict] = []
     if not line:
         return matches
 
+    line_len = len(line)
     pattern_types = compiled.pattern_types if active_types is None else active_types
     for pt in pattern_types:
+        pos = scan_start
+        if scan_starts is not None:
+            pt_pos = scan_starts.get(pt, pos)
+            if pt_pos > pos:
+                pos = pt_pos
+        if pos >= line_len:
+            continue
+
         if pt == "email":
             if "@" not in line:
                 continue
@@ -190,7 +201,8 @@ def _match_line(
         else:
             regex = compiled.patterns[pt]
 
-        for match in regex.finditer(line):
+        match_iter = regex.finditer(line, pos) if pos > 0 else regex.finditer(line)
+        for match in match_iter:
             entry: Dict = {
                 "type": pt,
                 "match": match.group(0),

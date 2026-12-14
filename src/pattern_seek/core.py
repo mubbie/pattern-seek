@@ -438,14 +438,34 @@ def _byte_offset_for_char(
     return lo
 
 
+def _build_window_scan_starts(
+    col_offset: int,
+    scan_start: int,
+    max_end: Dict[str, int],
+) -> Optional[Dict[str, int]]:
+    """Compute per-pattern local scan start positions for a continuation window."""
+    if not max_end:
+        return None
+    return {
+        pt: max(scan_start, prev_end - col_offset) for pt, prev_end in max_end.items()
+    }
+
+
 def _compute_window_split_bytes(
     buf: bytes,
     line_str: str,
     encoding: str,
     compiled: CompiledSearch,
     earliest_discarded_char: Optional[int],
-) -> int:
-    """Choose the byte offset where the next window begins, guaranteeing progress."""
+) -> Tuple[int, int]:
+    """
+    Choose (buffer_cut, resume_cut) byte offsets for the next window.
+
+    resume_cut is the earliest byte offset where unemitted matches can start.
+    buffer_cut <= resume_cut preserves up to _WINDOW_LOOKBEHIND_MARGIN lead-in
+    characters before resume_cut so regex lookbehinds remain intact while
+    guaranteeing forward progress (buffer_cut >= 1).
+    """
     overlap = _LINE_OVERLAP_BYTES
     if compiled.text_pattern is not None:
         text_bytes = (
@@ -459,31 +479,54 @@ def _compute_window_split_bytes(
 
     default_cut = max(1, len(buf) - overlap)
     min_cut = max(1, len(buf) - max_overlap)
-    cut = default_cut
+    resume_cut = default_cut
 
     if earliest_discarded_char is not None:
-        target_char = max(0, earliest_discarded_char - _WINDOW_LOOKBEHIND_MARGIN)
-        discard_cut = _byte_offset_for_char(buf, line_str, target_char, encoding)
-        if discard_cut < cut:
-            cut = discard_cut
+        discard_cut = _byte_offset_for_char(
+            buf, line_str, earliest_discarded_char, encoding
+        )
+        if discard_cut < resume_cut:
+            resume_cut = discard_cut
 
-    # If email search is active and cut lands inside a run of email local-part
-    # bytes (so '@' might lie past the window end), back up to the token start.
-    if "email" in compiled.pattern_types and cut > min_cut and cut < len(buf):
-        if buf[cut - 1] in _EMAIL_LOCAL_BYTES and buf[cut] in _EMAIL_LOCAL_BYTES:
-            pos = cut
+    # If email search is active and resume_cut lands inside a run of email
+    # local-part bytes (so '@' might lie past the window end), back up to the
+    # token start.
+    if (
+        "email" in compiled.pattern_types
+        and resume_cut > min_cut
+        and resume_cut < len(buf)
+    ):
+        if (
+            buf[resume_cut - 1] in _EMAIL_LOCAL_BYTES
+            and buf[resume_cut] in _EMAIL_LOCAL_BYTES
+        ):
+            pos = resume_cut
             while pos > min_cut and buf[pos - 1] in _EMAIL_LOCAL_BYTES:
                 pos -= 1
-            cut = max(min_cut, pos - _WINDOW_LOOKBEHIND_MARGIN)
+            resume_cut = pos
 
-    cut = max(min_cut, cut)
-    if encoding == "utf-8" and 0 < cut < len(buf):
-        cut = _utf8_safe_cut(buf, cut)
-        if cut == 0:
-            cut = min(len(buf), min_cut)
-    if cut > 1 and buf[cut - 1] == 13:
-        cut -= 1
-    return max(1, cut)
+    resume_cut = max(min_cut, resume_cut)
+    if encoding == "utf-8" and 0 < resume_cut < len(buf):
+        resume_cut = _utf8_safe_cut(buf, resume_cut)
+        if resume_cut == 0:
+            resume_cut = min(len(buf), min_cut)
+    resume_cut = max(1, resume_cut)
+
+    if encoding == "latin-1":
+        buffer_cut = max(1, resume_cut - _WINDOW_LOOKBEHIND_MARGIN)
+    else:
+        pos = resume_cut
+        min_pos = max(1, resume_cut - _WINDOW_LOOKBEHIND_MARGIN * 4)
+        chars = 0
+        while pos > min_pos and chars < _WINDOW_LOOKBEHIND_MARGIN:
+            pos -= 1
+            if (buf[pos] & 0xC0) != 0x80:
+                chars += 1
+        buffer_cut = _utf8_safe_cut(buf, pos) if pos > 1 else 1
+        if buffer_cut == 0:
+            buffer_cut = 1
+
+    return (buffer_cut, resume_cut)
 
 
 def _search_fd_bytes(
@@ -508,8 +551,8 @@ def _search_fd_bytes(
 
     in_long_line = False
     long_line_col_offset = 0
+    long_line_scan_start = 0
     long_line_max_end: Dict[str, int] = {}
-    long_line_prev_safe_end = -1
     long_line_head: Optional[str] = None
     long_line_pending_after: List[Dict] = []
 
@@ -649,12 +692,11 @@ def _search_fd_bytes(
         spans, active_types, ip_flags = find_candidate_lines(chunk, compiled, encoding)
         earliest_discarded_char: Optional[int] = None
         window_line_str = ""
-        window_safe_end = -1
 
         def _filter_window_matches(
             raw_matches: List[Dict], line_char_len: int
         ) -> List[Dict]:
-            nonlocal earliest_discarded_char, window_safe_end
+            nonlocal earliest_discarded_char
             if not is_window and not in_long_line:
                 return raw_matches
             safe_margin = min(
@@ -665,12 +707,13 @@ def _search_fd_bytes(
                 if is_window
                 else None
             )
-            if safe_end is not None:
-                window_safe_end = safe_end
             filtered: List[Dict] = []
             for m in raw_matches:
                 pt = m["type"]
-                if in_long_line and m["end"] <= long_line_prev_safe_end:
+                if (
+                    in_long_line
+                    and m["start"] < long_line_col_offset + long_line_scan_start
+                ):
                     continue
                 if safe_end is not None and m["end"] > safe_end:
                     local_start = m["start"] - long_line_col_offset
@@ -715,7 +758,16 @@ def _search_fd_bytes(
                         window_line_str = line_str
                     cur_line = line_num + idx
                     is_long_piece = (in_long_line or is_window) and idx == 0
-                    col_off = long_line_col_offset if (in_long_line and idx == 0) else 0
+                    is_cont = in_long_line and idx == 0
+                    col_off = long_line_col_offset if is_cont else 0
+                    scan_start = long_line_scan_start if is_cont else 0
+                    scan_starts = (
+                        _build_window_scan_starts(
+                            col_off, scan_start, long_line_max_end
+                        )
+                        if is_cont
+                        else None
+                    )
                     line_matches = _match_line(
                         line_str,
                         compiled,
@@ -723,6 +775,8 @@ def _search_fd_bytes(
                         col_offset=col_off,
                         active_types=active_types,
                         ip_flags=ip_flags,
+                        scan_start=scan_start,
+                        scan_starts=scan_starts,
                     )
                     if idx == 0 and line_matches:
                         line_matches = _filter_window_matches(
@@ -778,25 +832,26 @@ def _search_fd_bytes(
                     line_num += len(raw_lines)
                     in_long_line = False
                     long_line_col_offset = 0
+                    long_line_scan_start = 0
                     long_line_max_end.clear()
-                    long_line_prev_safe_end = -1
                     long_line_head = None
                 else:
-                    split_at = _compute_window_split_bytes(
+                    buffer_cut, resume_cut = _compute_window_split_bytes(
                         chunk,
                         window_line_str,
                         encoding,
                         compiled,
                         earliest_discarded_char,
                     )
-                    remainder = chunk[split_at:] + window_trailing_cr
+                    remainder = chunk[buffer_cut:] + window_trailing_cr
                     new_offset = long_line_col_offset + len(
-                        chunk[:split_at].decode(encoding, errors="replace")
+                        chunk[:buffer_cut].decode(encoding, errors="replace")
                     )
-                    long_line_prev_safe_end = (
-                        window_safe_end if window_safe_end >= 0 else new_offset
+                    lead_in_chars = len(
+                        chunk[buffer_cut:resume_cut].decode(encoding, errors="replace")
                     )
                     long_line_col_offset = new_offset
+                    long_line_scan_start = lead_in_chars
                     in_long_line = True
         else:
             # Fast path: only decode and run regexes on candidate lines
@@ -809,8 +864,15 @@ def _search_fd_bytes(
                     line_str = chunk[lstart:lend].decode(encoding, errors="replace")
                     if is_window and lstart == 0:
                         window_line_str = line_str
-                    col_off = (
-                        long_line_col_offset if (in_long_line and lstart == 0) else 0
+                    is_cont = in_long_line and lstart == 0
+                    col_off = long_line_col_offset if is_cont else 0
+                    scan_start = long_line_scan_start if is_cont else 0
+                    scan_starts = (
+                        _build_window_scan_starts(
+                            col_off, scan_start, long_line_max_end
+                        )
+                        if is_cont
+                        else None
                     )
                     line_matches = _match_line(
                         line_str,
@@ -819,6 +881,8 @@ def _search_fd_bytes(
                         col_offset=col_off,
                         active_types=active_types,
                         ip_flags=ip_flags,
+                        scan_start=scan_start,
+                        scan_starts=scan_starts,
                     )
                     if lstart == 0 and line_matches:
                         line_matches = _filter_window_matches(
@@ -873,25 +937,26 @@ def _search_fd_bytes(
                     line_num = cur_line + chunk.count(b"\n", cur_offset)
                     in_long_line = False
                     long_line_col_offset = 0
+                    long_line_scan_start = 0
                     long_line_max_end.clear()
-                    long_line_prev_safe_end = -1
                     long_line_head = None
                 else:
-                    split_at = _compute_window_split_bytes(
+                    buffer_cut, resume_cut = _compute_window_split_bytes(
                         chunk,
                         window_line_str,
                         encoding,
                         compiled,
                         earliest_discarded_char,
                     )
-                    remainder = chunk[split_at:] + window_trailing_cr
+                    remainder = chunk[buffer_cut:] + window_trailing_cr
                     new_offset = long_line_col_offset + len(
-                        chunk[:split_at].decode(encoding, errors="replace")
+                        chunk[:buffer_cut].decode(encoding, errors="replace")
                     )
-                    long_line_prev_safe_end = (
-                        window_safe_end if window_safe_end >= 0 else new_offset
+                    lead_in_chars = len(
+                        chunk[buffer_cut:resume_cut].decode(encoding, errors="replace")
                     )
                     long_line_col_offset = new_offset
+                    long_line_scan_start = lead_in_chars
                     in_long_line = True
             else:
                 # Zero candidate hits in this entire chunk
@@ -907,23 +972,26 @@ def _search_fd_bytes(
                     line_num += chunk.count(b"\n")
                     in_long_line = False
                     long_line_col_offset = 0
+                    long_line_scan_start = 0
                     long_line_max_end.clear()
-                    long_line_prev_safe_end = -1
                     long_line_head = None
                 else:
-                    split_at = _compute_window_split_bytes(
+                    buffer_cut, resume_cut = _compute_window_split_bytes(
                         chunk,
                         "",
                         encoding,
                         compiled,
                         None,
                     )
-                    remainder = chunk[split_at:] + window_trailing_cr
+                    remainder = chunk[buffer_cut:] + window_trailing_cr
                     new_offset = long_line_col_offset + len(
-                        chunk[:split_at].decode(encoding, errors="replace")
+                        chunk[:buffer_cut].decode(encoding, errors="replace")
                     )
-                    long_line_prev_safe_end = new_offset
+                    lead_in_chars = len(
+                        chunk[buffer_cut:resume_cut].decode(encoding, errors="replace")
+                    )
                     long_line_col_offset = new_offset
+                    long_line_scan_start = lead_in_chars
                     in_long_line = True
 
         buf = remainder
@@ -937,27 +1005,40 @@ def _compute_window_split_text(
     overlap_chars: int,
     compiled: CompiledSearch,
     earliest_discarded_char: Optional[int],
-) -> int:
-    """Choose the char offset where the next text window starts with progress."""
+) -> Tuple[int, int]:
+    """
+    Choose (buffer_cut, resume_cut) char offsets for the next text window.
+
+    resume_cut is the earliest char offset where unemitted matches can start.
+    buffer_cut <= resume_cut preserves up to _WINDOW_LOOKBEHIND_MARGIN lead-in
+    characters before resume_cut so regex lookbehinds remain intact.
+    """
     max_overlap = max(1, (max_chars * 3) // 4)
     eff_overlap = min(overlap_chars, max_overlap)
     default_cut = max(1, len(text) - eff_overlap)
     min_cut = max(1, len(text) - max_overlap)
-    cut = default_cut
+    resume_cut = default_cut
 
-    if earliest_discarded_char is not None:
-        target_char = max(0, earliest_discarded_char - _WINDOW_LOOKBEHIND_MARGIN)
-        if target_char < cut:
-            cut = target_char
+    if earliest_discarded_char is not None and earliest_discarded_char < resume_cut:
+        resume_cut = earliest_discarded_char
 
-    if "email" in compiled.pattern_types and cut > min_cut and cut < len(text):
-        if text[cut - 1] in _EMAIL_LOCAL_CHARS and text[cut] in _EMAIL_LOCAL_CHARS:
-            pos = cut
+    if (
+        "email" in compiled.pattern_types
+        and resume_cut > min_cut
+        and resume_cut < len(text)
+    ):
+        if (
+            text[resume_cut - 1] in _EMAIL_LOCAL_CHARS
+            and text[resume_cut] in _EMAIL_LOCAL_CHARS
+        ):
+            pos = resume_cut
             while pos > min_cut and text[pos - 1] in _EMAIL_LOCAL_CHARS:
                 pos -= 1
-            cut = max(min_cut, pos - _WINDOW_LOOKBEHIND_MARGIN)
+            resume_cut = pos
 
-    return max(1, max(min_cut, cut))
+    resume_cut = max(1, max(min_cut, resume_cut))
+    buffer_cut = max(1, resume_cut - _WINDOW_LOOKBEHIND_MARGIN)
+    return (buffer_cut, resume_cut)
 
 
 def _search_fd_text(
@@ -982,8 +1063,8 @@ def _search_fd_text(
     line_num = 1
     in_long_line = False
     long_line_col_offset = 0
+    long_line_scan_start = 0
     long_line_max_end: Dict[str, int] = {}
-    long_line_prev_safe_end = -1
     long_line_head: Optional[str] = None
     long_line_pending_after: List[Dict] = []
     max_chars = max(64, _MAX_LINE_BYTES // 2)
@@ -1055,8 +1136,22 @@ def _search_fd_text(
                     _truncate_context_line(line_str), pending_after
                 )
 
-            col_off = long_line_col_offset if (in_long_line and idx == 0) else 0
-            line_matches = _match_line(line_str, compiled, line_num, col_offset=col_off)
+            is_cont = in_long_line and idx == 0
+            col_off = long_line_col_offset if is_cont else 0
+            scan_start = long_line_scan_start if is_cont else 0
+            scan_starts = (
+                _build_window_scan_starts(col_off, scan_start, long_line_max_end)
+                if is_cont
+                else None
+            )
+            line_matches = _match_line(
+                line_str,
+                compiled,
+                line_num,
+                col_offset=col_off,
+                scan_start=scan_start,
+                scan_starts=scan_starts,
+            )
             earliest_discarded_char: Optional[int] = None
             safe_end: Optional[int] = None
             if (is_window or in_long_line) and idx == 0:
@@ -1074,7 +1169,10 @@ def _search_fd_text(
                     filtered: List[Dict] = []
                     for m in line_matches:
                         pt = m["type"]
-                        if in_long_line and m["end"] <= long_line_prev_safe_end:
+                        if (
+                            in_long_line
+                            and m["start"] < long_line_col_offset + long_line_scan_start
+                        ):
                             continue
                         if safe_end is not None and m["end"] > safe_end:
                             local_start = m["start"] - long_line_col_offset
@@ -1127,19 +1225,17 @@ def _search_fd_text(
                 line_num += 1
                 in_long_line = False
                 long_line_col_offset = 0
+                long_line_scan_start = 0
                 long_line_max_end.clear()
-                long_line_prev_safe_end = -1
                 long_line_head = None
             else:
-                cut = _compute_window_split_text(
+                buffer_cut, resume_cut = _compute_window_split_text(
                     text, max_chars, overlap_chars, compiled, earliest_discarded_char
                 )
-                next_carry = text[cut:] + trailing_cr
+                next_carry = text[buffer_cut:] + trailing_cr
                 in_long_line = True
-                long_line_prev_safe_end = (
-                    safe_end if safe_end is not None else (long_line_col_offset + cut)
-                )
-                long_line_col_offset += cut
+                long_line_col_offset += buffer_cut
+                long_line_scan_start = resume_cut - buffer_cut
 
         carry = next_carry
         if eof and not carry:

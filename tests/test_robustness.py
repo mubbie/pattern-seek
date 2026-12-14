@@ -402,6 +402,96 @@ def test_long_matches_crossing_window_cut_utf8_and_utf16(tmp_path: Path, monkeyp
     search_file(giant_path, "url")
 
 
+def test_window_restart_preserves_lookbehind_context_utf8_and_utf16(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setattr(core, "_CHUNK_BYTES", 256)
+    monkeypatch.setattr(core, "_MAX_LINE_BYTES", 2048)
+    monkeypatch.setattr(core, "_LINE_OVERLAP_BYTES", 256)
+
+    cases = [
+        (
+            "url_lb16",
+            "Xwww.example.org/",
+            "https://other.com/" + ("p" * 600),
+            ["url"],
+        ),
+        (
+            "url_lb_long",
+            "Xwww.a12345678901234567890123456.org/",
+            "https://other.com/" + ("p" * 600),
+            ["url"],
+        ),
+        (
+            "ip_lb",
+            "1.2.3.4.5.6.7.8.",
+            "9.10.11.12 https://other.com/" + ("p" * 600),
+            ["url", "ip"],
+        ),
+        (
+            "date_lb",
+            "1234567890123456",
+            "2023-01-15 https://other.com/" + ("p" * 600),
+            ["url", "date"],
+        ),
+        (
+            "guid_lb",
+            "0123456789abcdef",
+            "0123456789abcdef0123456789abcdef https://other.com/" + ("p" * 600),
+            ["url", "guid"],
+        ),
+    ]
+
+    for enc in ("utf-8", "utf-16"):
+        win_chars = (
+            core._MAX_LINE_BYTES if enc == "utf-8" else core._MAX_LINE_BYTES // 2
+        )
+        mpos = win_chars - 450
+        for name, pre, payload, types in cases:
+            pad = ("y " * ((mpos - len(pre)) // 2 + 1))[: mpos - len(pre)]
+            line = pad + pre + payload + " " + ("z " * 600)
+            content = line + "\nend\n"
+            path = tmp_path / f"{name}_{enc}.txt"
+            path.write_bytes(content.encode(enc))
+            got = search_file(path, types)
+            exp = find_pattern_matches(content, types)
+            assert got == exp, f"Mismatch for {name} ({enc})"
+
+    # Multibyte UTF-8 emojis immediately before the lookbehind boundary
+    emoji_pre = ("😀" * 350) + "Xwww.example.org/"
+    emoji_line = emoji_pre + "https://other.com/" + ("p" * 700) + " " + ("😀" * 300)
+    emoji_content = emoji_line + "\nend\n"
+    emoji_path = tmp_path / "url_lb_emoji.txt"
+    emoji_path.write_bytes(emoji_content.encode("utf-8"))
+    assert search_file(emoji_path, ["url"]) == find_pattern_matches(
+        emoji_content, ["url"]
+    )
+
+    # Repeating overlapping literal match phase must stay aligned across cuts
+    rep_content = ("a" * 5000) + "\n"
+    rep_path = tmp_path / "repeat_aa.txt"
+    rep_path.write_text(rep_content, encoding="utf-8")
+    assert search_file(rep_path, "text", text_pattern="aa") == find_pattern_matches(
+        rep_content, "text", text_pattern="aa"
+    )
+
+    # Discarded straddling match that shrinks on the next window (e.g., IPv6
+    # zone backtracking once a trailing ':' becomes visible past the window)
+    for enc in ("utf-8", "utf-16", "utf-32"):
+        win_chars = (
+            core._MAX_LINE_BYTES if enc == "utf-8" else core._MAX_LINE_BYTES // 2
+        )
+        lead = "a " * ((win_chars - 300) // 2)
+        shrink_line = (
+            lead + "fe80::1%eth0-aa-" + ("x" * 600) + ": " + ("b " * 400) + "\n"
+        )
+        p = tmp_path / f"shrink_zone_{enc}.txt"
+        p.write_bytes(shrink_line.encode(enc))
+        assert search_file(p, ["ip"]) == find_pattern_matches(
+            shrink_line, ["ip"]
+        ), f"Shrinking zone match failed for {enc}"
+
+
 def test_long_line_context_after_and_length_cap(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(core, "_CHUNK_BYTES", 256)
     monkeypatch.setattr(core, "_MAX_LINE_BYTES", 2048)
