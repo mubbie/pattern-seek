@@ -235,6 +235,37 @@ def test_very_long_lines_windowing_utf8_and_utf16(tmp_path: Path, monkeypatch):
     assert search_file(emoji_path, "email") == find_pattern_matches(content, "email")
 
 
+def test_dense_chunk_fast_path_matches_in_memory_parity(tmp_path: Path):
+    # > _DENSE_SPAN_LIMIT matching lines in a single chunk with CRLF and LF
+    lines = [
+        f"row {i} user{i}@example.com 10.1.{i % 255}.{(i * 7) % 255} "
+        f"2026-12-{(i % 28) + 1:02d} https://example.com/{i}\n"
+        for i in range(200)
+    ]
+    for name, eol in (("dense_lf.txt", "\n"), ("dense_crlf.txt", "\r\n")):
+        content = eol.join(ln.rstrip("\n") for ln in lines) + eol
+        path = tmp_path / name
+        path.write_bytes(content.encode("utf-8"))
+        for pts in (
+            ["email"],
+            ["email", "guid", "date", "url", "ip"],
+            ["ip", "email", "date"],
+        ):
+            for ctx in (0, 2):
+                got = search_file(path, pts, context_lines=ctx)
+                exp = find_pattern_matches(content, pts)
+                if ctx > 0:
+                    ref_lines = content.splitlines()
+                    for m in exp:
+                        li = m["line"] - 1
+                        m["context_line"] = ref_lines[li]
+                        m["context_before"] = ref_lines[max(0, li - ctx) : li]
+                        m["context_after"] = ref_lines[
+                            li + 1 : min(len(ref_lines), li + ctx + 1)
+                        ]
+                assert got == exp, f"Mismatch for {name} {pts} ctx={ctx}"
+
+
 def test_cr_only_file_exceeding_max_line_bytes(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(core, "_CHUNK_BYTES", 128)
     monkeypatch.setattr(core, "_MAX_LINE_BYTES", 512)

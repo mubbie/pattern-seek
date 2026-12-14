@@ -112,7 +112,7 @@ URL_PATTERN = (
 # IPv4 Pattern
 # Format: Four decimal octets separated by dots (each 0-255)
 # Examples: 192.168.1.1, 10.0.0.1, 255.255.255.255
-IPV4_PATTERN = rf"(?<![0-9]\.)\b{_IPV4_CORE}\b(?!\.[0-9])"
+IPV4_PATTERN = rf"(?=[0-9])(?<![0-9]\.)\b{_IPV4_CORE}\b(?!\.[0-9])"
 
 # IPv6 Pattern
 # Supports full, compressed (::), mixed IPv4/IPv6 (::ffff:192.0.2.1),

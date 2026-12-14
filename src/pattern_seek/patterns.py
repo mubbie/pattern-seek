@@ -48,6 +48,10 @@ _DATE_DELIM_YEAR_NEEDLE = b"\x02\x01\x01\x01\x01"
 _IPV4_BYTES_PREFILTER = re.compile(rb"\.\d{1,3}\.\d{1,3}\.")
 _IPV6_HEX_PREFILTER = re.compile(rb":\x01{1,4}:\x01{1,4}:\x01{1,4}:")
 
+_DENSE_SPAN_LIMIT = 64
+_IP_FLAG_V4 = 1
+_IP_FLAG_V6 = 2
+
 
 @dataclass(frozen=True)
 class CompiledSearch:
@@ -135,13 +139,16 @@ def _match_line(
     compiled: CompiledSearch,
     line_num: Optional[int],
     col_offset: int = 0,
+    active_types: Optional[Sequence[str]] = None,
+    ip_flags: int = _IP_FLAG_V4 | _IP_FLAG_V6,
 ) -> List[Dict]:
     """Run compiled patterns against a single decoded line with cheap guards."""
     matches: List[Dict] = []
     if not line:
         return matches
 
-    for pt in compiled.pattern_types:
+    pattern_types = compiled.pattern_types if active_types is None else active_types
+    for pt in pattern_types:
         if pt == "email":
             if "@" not in line:
                 continue
@@ -151,16 +158,25 @@ def _match_line(
                 continue
             regex = compiled.patterns[pt]
         elif pt == "ip":
-            has_dot = "." in line
-            has_colon = ":" in line
-            if not has_dot and not has_colon:
-                continue
-            if has_dot and not has_colon:
+            if ip_flags == _IP_FLAG_V4:
+                if "." not in line:
+                    continue
                 regex = _IPV4_RE
-            elif has_colon and not has_dot:
+            elif ip_flags == _IP_FLAG_V6:
+                if ":" not in line:
+                    continue
                 regex = _IPV6_RE
             else:
-                regex = compiled.patterns[pt]
+                has_dot = "." in line
+                has_colon = ":" in line
+                if not has_dot and not has_colon:
+                    continue
+                if has_dot and not has_colon:
+                    regex = _IPV4_RE
+                elif has_colon and not has_dot:
+                    regex = _IPV6_RE
+                else:
+                    regex = compiled.patterns[pt]
         elif pt == "text":
             if compiled.text_multiline:
                 continue
@@ -188,6 +204,72 @@ def _match_line(
     return matches
 
 
+def _match_chunk_text(
+    text: str,
+    compiled: CompiledSearch,
+    start_line: int,
+    active_types: Sequence[str],
+    ip_flags: int = _IP_FLAG_V4 | _IP_FLAG_V6,
+) -> List[Dict]:
+    """
+    Scan a whole decoded chunk once per active pattern type (dense-match fast path).
+
+    Precondition: text contains no windowed/partial line and context_lines == 0.
+    Produces matches in exact (line, pattern_type_order, start) order.
+    """
+    if not text or not active_types:
+        return []
+
+    count = text.count
+    rfind = text.rfind
+    single = len(active_types) == 1
+    out: List[Dict] = []
+    ranked: List[Tuple[int, int, Dict]] = []
+
+    for rank, pt in enumerate(active_types):
+        if pt == "text" and compiled.text_multiline:
+            continue
+        if pt == "ip":
+            if ip_flags == _IP_FLAG_V4:
+                regex = _IPV4_RE
+            elif ip_flags == _IP_FLAG_V6:
+                regex = _IPV6_RE
+            else:
+                regex = compiled.patterns[pt]
+        else:
+            regex = compiled.patterns[pt]
+
+        cur_line = start_line
+        last_nl = -1
+        prev_pos = 0
+        for match in regex.finditer(text):
+            m_start = match.start()
+            nl_cnt = count("\n", prev_pos, m_start)
+            if nl_cnt:
+                cur_line += nl_cnt
+                last_nl = rfind("\n", prev_pos, m_start)
+            prev_pos = m_start
+            col_base = last_nl + 1
+            entry: Dict = {
+                "type": pt,
+                "match": match.group(0),
+                "start": m_start - col_base,
+                "end": match.end() - col_base,
+                "line": cur_line,
+            }
+            if single:
+                out.append(entry)
+            else:
+                ranked.append((cur_line, rank, entry))
+
+    if single:
+        return out
+    if not ranked:
+        return []
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in ranked]
+
+
 def _add_line_span(chunk: bytes, pos: int, spans: Set[Tuple[int, int]]) -> int:
     """Record the byte span of the newline-delimited line containing pos."""
     line_start = chunk.rfind(b"\n", 0, pos) + 1
@@ -198,19 +280,25 @@ def _add_line_span(chunk: bytes, pos: int, spans: Set[Tuple[int, int]]) -> int:
     return line_end
 
 
-def find_candidate_line_spans(
+def find_candidate_lines(
     chunk: bytes,
     compiled: CompiledSearch,
     encoding: str,
-) -> Optional[List[Tuple[int, int]]]:
+) -> Tuple[Optional[List[Tuple[int, int]]], Tuple[str, ...], int]:
     """
-    Find sorted (start, end) byte spans of lines in chunk that may match.
+    Find candidate line spans and active pattern types for a byte chunk.
 
-    Returns None when byte-level pre-filtering cannot safely be applied
-    (for example, case-insensitive text search on non-ASCII data), signalling
-    the caller to decode and scan all lines in the chunk.
+    Returns (spans, active_types, ip_flags):
+    - spans == [] and active_types == (): zero hits in the entire chunk.
+    - spans is a sorted list: sparse chunk; only decode those lines and run
+      active_types.
+    - spans is None: dense chunk (or pre-filter inapplicable, e.g. non-ASCII
+      case-insensitive text); decode chunk once and run active_types.
     """
     spans: Set[Tuple[int, int]] = set()
+    active: List[str] = []
+    ip_flags = 0
+    dense = False
     chunk_len = len(chunk)
     hex_chunk: Optional[bytes] = None
     dig_chunk: Optional[bytes] = None
@@ -218,79 +306,159 @@ def find_candidate_line_spans(
     for pt in compiled.pattern_types:
         if pt == "email":
             pos = chunk.find(b"@")
+            if pos == -1:
+                continue
+            active.append(pt)
+            if dense:
+                continue
             while pos != -1:
                 line_end = _add_line_span(chunk, pos, spans)
+                if len(spans) > _DENSE_SPAN_LIMIT:
+                    dense = True
+                    spans.clear()
+                    break
                 if line_end >= chunk_len:
                     break
                 pos = chunk.find(b"@", line_end + 1)
 
         elif pt == "url":
+            hit = False
             for needle in (b"://", b"www."):
                 pos = chunk.find(needle)
+                if pos == -1:
+                    continue
+                hit = True
+                if dense:
+                    break
                 while pos != -1:
                     line_end = _add_line_span(chunk, pos, spans)
+                    if len(spans) > _DENSE_SPAN_LIMIT:
+                        dense = True
+                        spans.clear()
+                        break
                     if line_end >= chunk_len:
                         break
                     pos = chunk.find(needle, line_end + 1)
+            if hit:
+                active.append(pt)
 
         elif pt == "ip":
-            pos = 0
-            while pos < chunk_len:
-                m = _IPV4_BYTES_PREFILTER.search(chunk, pos)
-                if m is None:
-                    break
-                line_end = _add_line_span(chunk, m.start(), spans)
-                pos = line_end + 1
+            pt_flags = 0
+            m = _IPV4_BYTES_PREFILTER.search(chunk)
+            if m is not None:
+                pt_flags |= _IP_FLAG_V4
+                if not dense:
+                    pos = m.start()
+                    while True:
+                        line_end = _add_line_span(chunk, pos, spans)
+                        if len(spans) > _DENSE_SPAN_LIMIT:
+                            dense = True
+                            spans.clear()
+                            break
+                        if line_end + 1 >= chunk_len:
+                            break
+                        m = _IPV4_BYTES_PREFILTER.search(chunk, line_end + 1)
+                        if m is None:
+                            break
+                        pos = m.start()
 
             pos = chunk.find(b"::")
-            while pos != -1:
-                line_end = _add_line_span(chunk, pos, spans)
-                if line_end >= chunk_len:
-                    break
-                pos = chunk.find(b"::", line_end + 1)
+            if pos != -1:
+                pt_flags |= _IP_FLAG_V6
+                if not dense:
+                    while pos != -1:
+                        line_end = _add_line_span(chunk, pos, spans)
+                        if len(spans) > _DENSE_SPAN_LIMIT:
+                            dense = True
+                            spans.clear()
+                            break
+                        if line_end >= chunk_len:
+                            break
+                        pos = chunk.find(b"::", line_end + 1)
 
-            if b":" in chunk:
+            if b":" in chunk and (not dense or not (pt_flags & _IP_FLAG_V6)):
                 if hex_chunk is None:
                     hex_chunk = chunk.translate(_HEX_TABLE)
-                pos = 0
-                while pos < chunk_len:
-                    m = _IPV6_HEX_PREFILTER.search(hex_chunk, pos)
-                    if m is None:
-                        break
-                    line_end = _add_line_span(chunk, m.start(), spans)
-                    pos = line_end + 1
+                m = _IPV6_HEX_PREFILTER.search(hex_chunk)
+                if m is not None:
+                    pt_flags |= _IP_FLAG_V6
+                    if not dense:
+                        pos = m.start()
+                        while True:
+                            line_end = _add_line_span(chunk, pos, spans)
+                            if len(spans) > _DENSE_SPAN_LIMIT:
+                                dense = True
+                                spans.clear()
+                                break
+                            if line_end + 1 >= chunk_len:
+                                break
+                            m = _IPV6_HEX_PREFILTER.search(hex_chunk, line_end + 1)
+                            if m is None:
+                                break
+                            pos = m.start()
+
+            if pt_flags:
+                ip_flags = pt_flags
+                active.append(pt)
 
         elif pt == "guid":
             if hex_chunk is None:
                 hex_chunk = chunk.translate(_HEX_TABLE)
+            hit = False
             for needle in (_GUID_HYPH_NEEDLE, _HEX32_NEEDLE):
                 pos = hex_chunk.find(needle)
+                if pos == -1:
+                    continue
+                hit = True
+                if dense:
+                    break
                 while pos != -1:
                     line_end = _add_line_span(chunk, pos, spans)
+                    if len(spans) > _DENSE_SPAN_LIMIT:
+                        dense = True
+                        spans.clear()
+                        break
                     if line_end >= chunk_len:
                         break
                     pos = hex_chunk.find(needle, line_end + 1)
+            if hit:
+                active.append(pt)
 
         elif pt == "date":
             if dig_chunk is None:
                 dig_chunk = chunk.translate(_DIGIT_TABLE)
+            hit = False
             for needle in (
                 _DATE_YEAR_DASH_NEEDLE,
                 _DATE_DASH_YEAR_NEEDLE,
                 _DATE_DELIM_YEAR_NEEDLE,
             ):
                 pos = dig_chunk.find(needle)
+                if pos == -1:
+                    continue
+                hit = True
+                if dense:
+                    break
                 while pos != -1:
                     line_end = _add_line_span(chunk, pos, spans)
+                    if len(spans) > _DENSE_SPAN_LIMIT:
+                        dense = True
+                        spans.clear()
+                        break
                     if line_end >= chunk_len:
                         break
                     pos = dig_chunk.find(needle, line_end + 1)
+            if hit:
+                active.append(pt)
 
         elif pt == "text":
             if compiled.text_multiline:
                 continue
             if compiled.text_pattern is not None and "\ufffd" in compiled.text_pattern:
-                return None
+                dense = True
+                spans.clear()
+                active.append(pt)
+                continue
             if compiled.case_sensitive:
                 text_needle = (
                     compiled.text_latin1
@@ -300,8 +468,17 @@ def find_candidate_line_spans(
                 if not text_needle:
                     continue
                 pos = chunk.find(text_needle)
+                if pos == -1:
+                    continue
+                active.append(pt)
+                if dense:
+                    continue
                 while pos != -1:
                     line_end = _add_line_span(chunk, pos, spans)
+                    if len(spans) > _DENSE_SPAN_LIMIT:
+                        dense = True
+                        spans.clear()
+                        break
                     if line_end >= chunk_len:
                         break
                     pos = chunk.find(text_needle, line_end + 1)
@@ -310,17 +487,45 @@ def find_candidate_line_spans(
                     lower_chunk = chunk.lower()
                     ascii_needle = compiled.text_ascii_lower
                     pos = lower_chunk.find(ascii_needle)
+                    if pos == -1:
+                        continue
+                    active.append(pt)
+                    if dense:
+                        continue
                     while pos != -1:
                         line_end = _add_line_span(chunk, pos, spans)
+                        if len(spans) > _DENSE_SPAN_LIMIT:
+                            dense = True
+                            spans.clear()
+                            break
                         if line_end >= chunk_len:
                             break
                         pos = lower_chunk.find(ascii_needle, line_end + 1)
                 else:
-                    return None
+                    dense = True
+                    spans.clear()
+                    active.append(pt)
 
-    if not spans:
-        return []
-    return sorted(spans)
+    if not active:
+        return ([], (), 0)
+    if dense:
+        return (None, tuple(active), ip_flags)
+    return (sorted(spans), tuple(active), ip_flags)
+
+
+def find_candidate_line_spans(
+    chunk: bytes,
+    compiled: CompiledSearch,
+    encoding: str,
+) -> Optional[List[Tuple[int, int]]]:
+    """
+    Find sorted (start, end) byte spans of lines in chunk that may match.
+
+    Returns None when byte-level pre-filtering cannot safely be applied or when
+    hit density is high enough that decoding the whole chunk is faster.
+    """
+    spans, _, _ = find_candidate_lines(chunk, compiled, encoding)
+    return spans
 
 
 def find_pattern_matches(
