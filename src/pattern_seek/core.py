@@ -4,6 +4,7 @@ import glob
 import os
 import re
 import stat
+import sys
 from collections import deque
 from typing import (
     Deque,
@@ -54,6 +55,57 @@ _UTF8_MULTIBYTE_RE = re.compile(
 # Worker process state (initialized once per worker process when workers > 1)
 _WORKER_COMPILED: Optional[CompiledSearch] = None
 _WORKER_CONTEXT: int = 0
+_ACTIVE_NOTICES: Optional[List[str]] = None
+
+
+def _emit_notices(notices: Sequence[str]) -> None:
+    """Write one-line notices to stderr without aborting on closed streams."""
+    for msg in notices:
+        try:
+            sys.stderr.write(f"{msg}\n")
+        except OSError:
+            pass
+
+
+def _record_notice(msg: str) -> None:
+    """Buffer a notice for the active batch collector, or write directly to stderr."""
+    if _ACTIVE_NOTICES is not None:
+        _ACTIVE_NOTICES.append(msg)
+    else:
+        _emit_notices((msg,))
+
+
+def _validate_bomless_utf16(
+    even: bytes,
+    encoding: str,
+    is_eof: bool,
+) -> Optional[Tuple[str, int]]:
+    """Validate candidate BOM-less UTF-16 bytes as plausible text (not binary)."""
+    if not even:
+        return None
+    try:
+        decoded = codecs.getincrementaldecoder(encoding)("strict").decode(
+            even, final=is_eof
+        )
+    except UnicodeDecodeError:
+        return None
+    if not decoded or "\x00" in decoded:
+        return None
+
+    non_text = 0
+    ascii_text = 0
+    for ch in decoded:
+        cp = ord(ch)
+        if (cp < 0x20 and ch not in "\t\n\v\f\r\x1b") or (0x7F <= cp <= 0x9F):
+            return None
+        if 0x20 <= cp <= 0x7E or ch in "\t\n\r":
+            ascii_text += 1
+        elif not ch.isprintable() and not ch.isspace() and ch != "\x1b":
+            non_text += 1
+
+    if ascii_text < 2 or non_text > len(decoded) * 0.01:
+        return None
+    return (encoding, 0)
 
 
 def _detect_encoding(sample: bytes, is_eof: bool) -> Optional[Tuple[str, int]]:
@@ -81,20 +133,27 @@ def _detect_encoding(sample: bytes, is_eof: bool) -> Optional[Tuple[str, int]]:
         return ("utf-8", 3)
 
     # No BOM, but contains NUL bytes: check BOM-less UTF-16 heuristic before
-    # declaring binary.
+    # declaring binary. Do not reject unaligned 0x00 0x00 across code units
+    # (e.g. ASCII 'o' [6F 00] followed by CJK U+4E00 [00 4E] or U+0100 [00 01]).
     if b"\x00" in sample:
-        if len(sample) >= 4 and b"\x00\x00" not in sample:
+        if len(sample) >= 4 and not (is_eof and len(sample) % 2 != 0):
             even_len = len(sample) & ~1
             even = sample[:even_len]
-            pairs = even_len // 2
             even_nuls = even[0::2].count(0)
             odd_nuls = even[1::2].count(0)
-            if odd_nuls >= pairs * 0.8 and even_nuls == 0:
-                res = _validate_wide_encoding(even, "utf-16-le", 0, 2)
-                if res is not None:
-                    return res
-            if even_nuls >= pairs * 0.8 and odd_nuls == 0:
-                res = _validate_wide_encoding(even, "utf-16-be", 0, 2)
+            candidates: List[str] = []
+            if odd_nuls >= 2 and odd_nuls > even_nuls:
+                candidates.append("utf-16-le")
+                if even_nuls >= 2:
+                    candidates.append("utf-16-be")
+            elif even_nuls >= 2 and even_nuls > odd_nuls:
+                candidates.append("utf-16-be")
+                if odd_nuls >= 2:
+                    candidates.append("utf-16-le")
+            elif odd_nuls >= 2 and even_nuls >= 2:
+                candidates.extend(("utf-16-le", "utf-16-be"))
+            for cand in candidates:
+                res = _validate_bomless_utf16(even, cand, is_eof)
                 if res is not None:
                     return res
         return None
@@ -428,6 +487,8 @@ def _search_fd_bytes(
     encoding: str,
     compiled: CompiledSearch,
     context_lines: int,
+    file_path: str = "",
+    utf8_confirmed: bool = False,
 ) -> List[Dict]:
     """Stream-search an ASCII-superset (UTF-8 / latin-1) file descriptor."""
     buf = first_chunk
@@ -512,6 +573,24 @@ def _search_fd_bytes(
                 chunk = buf
                 remainder = b""
                 is_window = True
+
+        # If initial sample was pure ASCII (provisional UTF-8) and a later chunk
+        # contains invalid UTF-8 bytes without valid UTF-8 multibyte sequences,
+        # fall back to latin-1 for this chunk and the remainder of the file.
+        if encoding == "utf-8" and not chunk.isascii():
+            try:
+                codecs.getincrementaldecoder("utf-8")("strict").decode(
+                    chunk, final=(not is_window)
+                )
+                utf8_confirmed = True
+            except UnicodeDecodeError:
+                if not utf8_confirmed and not _UTF8_MULTIBYTE_RE.search(chunk):
+                    encoding = "latin-1"
+                    label = file_path or "<file>"
+                    _record_notice(
+                        f"Notice: {label}: invalid UTF-8 detected, "
+                        "falling back to latin-1"
+                    )
 
         # Handle context hand-off around windowed lines and chunk boundaries.
         if context_lines > 0:
@@ -1060,19 +1139,31 @@ def _search_file_compiled(
         if not sample_chunk:
             return []
 
+        sample_slice = sample_chunk[:_SAMPLE_BYTES]
         detected = _detect_encoding(
-            sample_chunk[:_SAMPLE_BYTES],
+            sample_slice,
             is_eof=(eof and len(sample_chunk) <= _SAMPLE_BYTES),
         )
         if detected is None:
+            _record_notice(f"Skipping binary file: {path_str}")
             return []
 
         encoding, bom_len = detected
         first_payload = sample_chunk[bom_len:]
 
         if encoding in ("utf-8", "latin-1"):
+            utf8_confirmed = encoding == "utf-8" and (
+                bom_len > 0 or not sample_slice.isascii()
+            )
             return _search_fd_bytes(
-                fd, first_payload, eof, encoding, compiled, context_lines
+                fd,
+                first_payload,
+                eof,
+                encoding,
+                compiled,
+                context_lines,
+                file_path=path_str,
+                utf8_confirmed=utf8_confirmed,
             )
         return _search_fd_text(
             fd, first_payload, eof, encoding, compiled, context_lines
@@ -1201,8 +1292,13 @@ def _process_single_file(
     from_walk: bool,
     compiled: CompiledSearch,
     context_lines: int,
+    notices: Optional[List[str]] = None,
 ) -> Optional[Dict]:
     """Search one file, returning a result dict or None if it vanished mid-walk."""
+    global _ACTIVE_NOTICES
+    prev_notices = _ACTIVE_NOTICES
+    if notices is not None:
+        _ACTIVE_NOTICES = notices
     try:
         file_matches = _search_file_compiled(
             file_path, compiled, context_lines=context_lines
@@ -1214,6 +1310,8 @@ def _process_single_file(
         return {"file": file_path, "error": f"File not found: {file_path}"}
     except Exception as exc:
         return {"file": file_path, "error": str(exc)}
+    finally:
+        _ACTIVE_NOTICES = prev_notices
 
 
 def _init_worker(
@@ -1233,16 +1331,29 @@ def _init_worker(
     _WORKER_CONTEXT = context_lines
 
 
-def _worker_search_batch(batch: List[Tuple[str, bool]]) -> List[Dict]:
+def _worker_search_batch(
+    batch: List[Tuple[str, bool]],
+) -> List[Tuple[Optional[Dict], List[str]]]:
     assert _WORKER_COMPILED is not None
-    out: List[Dict] = []
+    out: List[Tuple[Optional[Dict], List[str]]] = []
     for file_path, from_walk in batch:
+        notices: List[str] = []
         res = _process_single_file(
-            file_path, from_walk, _WORKER_COMPILED, _WORKER_CONTEXT
+            file_path, from_walk, _WORKER_COMPILED, _WORKER_CONTEXT, notices=notices
         )
-        if res is not None:
-            out.append(res)
+        if res is not None or notices:
+            out.append((res, notices))
     return out
+
+
+def _yield_batch_results(
+    batch_results: List[Tuple[Optional[Dict], List[str]]],
+) -> Iterator[Dict]:
+    for res, notices in batch_results:
+        if notices:
+            _emit_notices(notices)
+        if res is not None:
+            yield res
 
 
 def iter_search_files(
@@ -1286,7 +1397,9 @@ def iter_search_files(
     # Parallel path: only spawn a process pool once we have more than one batch
     # of files so single-file and small-directory searches pay zero spawn cost.
     pending_batch: List[Tuple[str, bool]] = []
-    in_flight: Deque[concurrent.futures.Future[List[Dict]]] = deque()
+    in_flight: Deque[
+        concurrent.futures.Future[List[Tuple[Optional[Dict], List[str]]]]
+    ] = deque()
     max_in_flight = workers * 4
     pool: Optional[concurrent.futures.ProcessPoolExecutor] = None
 
@@ -1298,7 +1411,7 @@ def iter_search_files(
                     in_flight.append(pool.submit(_worker_search_batch, pending_batch))
                     pending_batch = []
                 while in_flight:
-                    yield from in_flight.popleft().result()
+                    yield from _yield_batch_results(in_flight.popleft().result())
                 if pending_batch:
                     for fp, fw in pending_batch:
                         res = _process_single_file(fp, fw, compiled, context_lines)
@@ -1325,7 +1438,7 @@ def iter_search_files(
                 in_flight.append(pool.submit(_worker_search_batch, pending_batch))
                 pending_batch = []
                 while len(in_flight) >= max_in_flight:
-                    yield from in_flight.popleft().result()
+                    yield from _yield_batch_results(in_flight.popleft().result())
 
         if pending_batch:
             if pool is not None:
@@ -1337,7 +1450,7 @@ def iter_search_files(
                         yield res
 
         while in_flight:
-            yield from in_flight.popleft().result()
+            yield from _yield_batch_results(in_flight.popleft().result())
     finally:
         if pool is not None:
             pool.shutdown(wait=True)

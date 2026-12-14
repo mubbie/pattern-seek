@@ -156,6 +156,59 @@ def test_stray_nul_after_sample_preserves_matches(tmp_path: Path):
     assert matches_200k[-1]["match"] == "user9999@example.com"
 
 
+def test_late_latin1_fallback_and_stderr_notice(tmp_path: Path, capsys):
+    lat = tmp_path / "latin1_late.txt"
+    lat.write_bytes(
+        ("ascii line\n" * 1000 + "café au lait josé@example.com\n").encode("latin-1")
+    )
+
+    ci_matches = search_file(lat, "text", text_pattern="café", case_sensitive=False)
+    assert len(ci_matches) == 1
+    assert ci_matches[0]["line"] == 1001
+    assert ci_matches[0]["match"] == "café"
+    err = capsys.readouterr().err
+    assert "latin-1" in err and str(lat) in err
+
+    cs_matches = search_file(lat, "text", text_pattern="café", case_sensitive=True)
+    assert len(cs_matches) == 1
+    assert cs_matches[0]["line"] == 1001
+    assert cs_matches[0]["match"] == "café"
+    err_cs = capsys.readouterr().err
+    assert "latin-1" in err_cs
+
+
+def test_bomless_utf16_cjk_and_low_zero_codepoints(tmp_path: Path):
+    for name, text in (
+        ("cjk.txt", "hello一 john@example.com\n" * 50),
+        ("ideographic_space.txt", "hello\u3000 john@example.com\n" * 50),
+        ("latin_ext_a.txt", "helloĀ john@example.com\n" * 50),
+    ):
+        for enc in ("utf-16-le", "utf-16-be"):
+            path = tmp_path / f"{enc}_{name}"
+            path.write_bytes(text.encode(enc))
+            matches = search_file(path, "email")
+            assert len(matches) == 50, f"Failed for {enc} {name}"
+            assert matches[0]["match"] == "john@example.com"
+
+
+def test_binary_skip_prints_stderr_notice(tmp_path: Path, capsys):
+    png = tmp_path / "img.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR user@example.com \x00\xff")
+    assert search_file(png, "email") == []
+    err = capsys.readouterr().err
+    assert "Skipping binary file" in err
+    assert str(png) in err
+
+    # Also verify notice via iter_search_files (workers=1 and workers=2)
+    for i in range(140):
+        (tmp_path / f"t_{i:03d}.txt").write_text("plain line\n", encoding="utf-8")
+    for w in (1, 2):
+        list(iter_search_files(tmp_path, "email", workers=w))
+        w_err = capsys.readouterr().err
+        assert "Skipping binary file" in w_err
+        assert str(png) in w_err
+
+
 def test_very_long_lines_windowing_utf8_and_utf16(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(core, "_CHUNK_BYTES", 128)
     monkeypatch.setattr(core, "_MAX_LINE_BYTES", 1024)
