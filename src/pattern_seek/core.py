@@ -28,7 +28,18 @@ _SAMPLE_BYTES = 8192
 _CHUNK_BYTES = 65536
 _MAX_LINE_BYTES = 4 * 1024 * 1024
 _LINE_OVERLAP_BYTES = 4096
+_MAX_CONTEXT_LINE_CHARS = 32768
+_WINDOW_CONTEXT_HEAD_CHARS = 4096
+_WINDOW_CONTEXT_MARGIN = 256
+_WINDOW_LOOKBEHIND_MARGIN = 16
 _BATCH_SIZE = 128
+
+_EMAIL_LOCAL_BYTES = frozenset(
+    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-"
+)
+_EMAIL_LOCAL_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-"
+)
 
 # Non-text C0 control bytes (excluding \t, \n, \v, \f, \r, ESC)
 _NON_TEXT_CTRL = bytes(
@@ -153,12 +164,72 @@ def _strip_cr_bytes(raw: bytes) -> bytes:
     return raw
 
 
+def _truncate_context_line(
+    line: str,
+    max_chars: int = _MAX_CONTEXT_LINE_CHARS,
+    force_ellipsis: bool = False,
+) -> str:
+    """Cap a context line to a bounded length so giant lines never flood output."""
+    if len(line) > max_chars:
+        return line[:max_chars] + "..."
+    if force_ellipsis:
+        return line + "..."
+    return line
+
+
+def _decode_context_slice(
+    buf: bytes,
+    start: int,
+    end: int,
+    encoding: str,
+    max_chars: int = _MAX_CONTEXT_LINE_CHARS,
+    force_ellipsis: bool = False,
+) -> str:
+    """Decode a line slice for context while bounding work on gigantic lines."""
+    if end > start and buf[end - 1] == 13:
+        end -= 1
+    byte_limit = max_chars * 4
+    truncated = force_ellipsis
+    if end - start > byte_limit:
+        cut = start + byte_limit
+        if encoding == "utf-8":
+            cut = _utf8_safe_cut(buf, cut)
+            if cut < start:
+                cut = start
+        end = cut
+        truncated = True
+    decoded = buf[start:end].decode(encoding, errors="replace")
+    return _truncate_context_line(
+        decoded, max_chars=max_chars, force_ellipsis=truncated
+    )
+
+
+def _make_context_line(
+    line: str,
+    local_start: int,
+    local_end: int,
+    has_prefix: bool,
+    has_suffix: bool,
+) -> str:
+    """Return full line when short, or a bounded snippet centered on the match."""
+    if not has_prefix and not has_suffix and len(line) <= _MAX_CONTEXT_LINE_CHARS:
+        return line
+    snip_start = max(0, local_start - _WINDOW_CONTEXT_MARGIN)
+    snip_end = min(len(line), local_end + _WINDOW_CONTEXT_MARGIN)
+    if snip_end - snip_start > _MAX_CONTEXT_LINE_CHARS:
+        snip_end = snip_start + _MAX_CONTEXT_LINE_CHARS
+    prefix = "..." if (has_prefix or snip_start > 0) else ""
+    suffix = "..." if (has_suffix or snip_end < len(line)) else ""
+    return f"{prefix}{line[snip_start:snip_end]}{suffix}"
+
+
 def _extract_context_before(
     chunk: bytes,
     line_start: int,
     context_lines: int,
     prev_lines: Deque[str],
     encoding: str,
+    first_line_override: Optional[str] = None,
 ) -> List[str]:
     """Collect up to context_lines decoded lines immediately before line_start."""
     collected: List[str] = []
@@ -167,9 +238,10 @@ def _extract_context_before(
         # pos points right after a '\n' at pos - 1
         end = pos - 1
         start = chunk.rfind(b"\n", 0, end) + 1
-        collected.append(
-            _strip_cr_bytes(chunk[start:end]).decode(encoding, errors="replace")
-        )
+        if start == 0 and first_line_override is not None:
+            collected.append(first_line_override)
+        else:
+            collected.append(_decode_context_slice(chunk, start, end, encoding))
         pos = start
     collected.reverse()
     if len(collected) < context_lines and prev_lines:
@@ -192,13 +264,9 @@ def _extract_context_after(
     while len(collected) < context_lines and pos < chunk_len:
         nl = chunk.find(b"\n", pos)
         if nl == -1:
-            collected.append(
-                _strip_cr_bytes(chunk[pos:]).decode(encoding, errors="replace")
-            )
+            collected.append(_decode_context_slice(chunk, pos, chunk_len, encoding))
             break
-        collected.append(
-            _strip_cr_bytes(chunk[pos:nl]).decode(encoding, errors="replace")
-        )
+        collected.append(_decode_context_slice(chunk, pos, nl, encoding))
         pos = nl + 1
     return collected
 
@@ -208,6 +276,7 @@ def _update_tail_lines(
     prev_lines: Deque[str],
     context_lines: int,
     encoding: str,
+    first_line_override: Optional[str] = None,
 ) -> None:
     """Update rolling deque with the last context_lines complete lines of chunk."""
     if context_lines <= 0 or not chunk:
@@ -217,14 +286,28 @@ def _update_tail_lines(
     tail: List[str] = []
     while len(tail) < context_lines and pos >= 0:
         start = chunk.rfind(b"\n", 0, pos) + 1
-        tail.append(
-            _strip_cr_bytes(chunk[start:pos]).decode(encoding, errors="replace")
-        )
+        if start == 0 and first_line_override is not None:
+            tail.append(first_line_override)
+        else:
+            tail.append(_decode_context_slice(chunk, start, pos, encoding))
         if start == 0:
             break
         pos = start - 1
     tail.reverse()
     prev_lines.extend(tail)
+
+
+def _fulfill_pending_after_single(
+    line_str: str,
+    pending_after: List[Tuple[Dict, int]],
+) -> List[Tuple[Dict, int]]:
+    """Append a single context line to all pending context_after entries."""
+    still_pending: List[Tuple[Dict, int]] = []
+    for match, rem in pending_after:
+        match["context_after"].append(line_str)
+        if rem > 1:
+            still_pending.append((match, rem - 1))
+    return still_pending
 
 
 def _fulfill_pending_after_bytes(
@@ -242,13 +325,9 @@ def _fulfill_pending_after_bytes(
     while len(head_lines) < max_need and pos < chunk_len:
         nl = chunk.find(b"\n", pos)
         if nl == -1:
-            head_lines.append(
-                _strip_cr_bytes(chunk[pos:]).decode(encoding, errors="replace")
-            )
+            head_lines.append(_decode_context_slice(chunk, pos, chunk_len, encoding))
             break
-        head_lines.append(
-            _strip_cr_bytes(chunk[pos:nl]).decode(encoding, errors="replace")
-        )
+        head_lines.append(_decode_context_slice(chunk, pos, nl, encoding))
         pos = nl + 1
 
     still_pending: List[Tuple[Dict, int]] = []
@@ -268,6 +347,78 @@ def _utf8_safe_cut(buf: bytes, cut: int) -> int:
     while pos > min_pos and (buf[pos] & 0xC0) == 0x80:
         pos -= 1
     return pos
+
+
+def _byte_offset_for_char(
+    chunk: bytes, line_str: str, target_char: int, encoding: str
+) -> int:
+    """Convert a character offset in decoded line_str back to a byte offset in chunk."""
+    if target_char <= 0:
+        return 0
+    if target_char >= len(line_str):
+        return len(chunk)
+    if encoding == "latin-1" or chunk.isascii():
+        return target_char
+    if "\ufffd" not in line_str:
+        return len(line_str[:target_char].encode("utf-8"))
+    lo, hi = 0, len(chunk)
+    while lo < hi:
+        mid = _utf8_safe_cut(chunk, (lo + hi + 1) // 2)
+        if mid <= lo:
+            break
+        if len(chunk[:mid].decode("utf-8", errors="replace")) <= target_char:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _compute_window_split_bytes(
+    buf: bytes,
+    line_str: str,
+    encoding: str,
+    compiled: CompiledSearch,
+    earliest_discarded_char: Optional[int],
+) -> int:
+    """Choose the byte offset where the next window begins, guaranteeing progress."""
+    overlap = _LINE_OVERLAP_BYTES
+    if compiled.text_pattern is not None:
+        text_bytes = (
+            len(compiled.text_pattern)
+            if encoding == "latin-1"
+            else len(compiled.text_pattern.encode("utf-8"))
+        )
+        overlap = max(overlap, text_bytes + 64)
+    max_overlap = max(1, (_MAX_LINE_BYTES * 3) // 4)
+    overlap = min(overlap, max_overlap)
+
+    default_cut = max(1, len(buf) - overlap)
+    min_cut = max(1, len(buf) - max_overlap)
+    cut = default_cut
+
+    if earliest_discarded_char is not None:
+        target_char = max(0, earliest_discarded_char - _WINDOW_LOOKBEHIND_MARGIN)
+        discard_cut = _byte_offset_for_char(buf, line_str, target_char, encoding)
+        if discard_cut < cut:
+            cut = discard_cut
+
+    # If email search is active and cut lands inside a run of email local-part
+    # bytes (so '@' might lie past the window end), back up to the token start.
+    if "email" in compiled.pattern_types and cut > min_cut and cut < len(buf):
+        if buf[cut - 1] in _EMAIL_LOCAL_BYTES and buf[cut] in _EMAIL_LOCAL_BYTES:
+            pos = cut
+            while pos > min_cut and buf[pos - 1] in _EMAIL_LOCAL_BYTES:
+                pos -= 1
+            cut = max(min_cut, pos - _WINDOW_LOOKBEHIND_MARGIN)
+
+    cut = max(min_cut, cut)
+    if encoding == "utf-8" and 0 < cut < len(buf):
+        cut = _utf8_safe_cut(buf, cut)
+        if cut == 0:
+            cut = min(len(buf), min_cut)
+    if cut > 1 and buf[cut - 1] == 13:
+        cut -= 1
+    return max(1, cut)
 
 
 def _search_fd_bytes(
@@ -291,6 +442,9 @@ def _search_fd_bytes(
     in_long_line = False
     long_line_col_offset = 0
     long_line_max_end: Dict[str, int] = {}
+    long_line_prev_safe_end = -1
+    long_line_head: Optional[str] = None
+    long_line_pending_after: List[Dict] = []
 
     while buf or not eof:
         while len(buf) < _CHUNK_BYTES and not eof:
@@ -303,16 +457,27 @@ def _search_fd_bytes(
         if not buf:
             break
 
-        # Split buf into a line-aligned chunk (or bounded overlapping window for
-        # gigantic single lines without newlines).
+        # Split buf into a line-aligned chunk (detecting standalone CR before
+        # falling back to bounded windowing for gigantic single lines).
         is_window = False
-        split_at = len(buf)
         if eof:
             chunk = buf
             remainder = b""
+            if b"\n" not in chunk and b"\r" in chunk:
+                chunk = chunk.replace(b"\r", b"\n")
         else:
             last_nl = buf.rfind(b"\n")
-            while last_nl == -1 and len(buf) < _MAX_LINE_BYTES and not eof:
+            last_cr = (
+                buf.rfind(b"\r", 0, len(buf) - 1)
+                if (last_nl == -1 and len(buf) > 1)
+                else -1
+            )
+            while (
+                last_nl == -1
+                and last_cr == -1
+                and len(buf) < _MAX_LINE_BYTES
+                and not eof
+            ):
                 more = os.read(fd, _CHUNK_BYTES)
                 if not more:
                     eof = True
@@ -323,53 +488,103 @@ def _search_fd_bytes(
                 if nl_in_more != -1:
                     last_nl = prev_len + nl_in_more
                     break
+                if len(buf) > 1:
+                    cr_pos = buf.rfind(b"\r", max(0, prev_len - 1), len(buf) - 1)
+                    if cr_pos != -1:
+                        last_cr = cr_pos
+                        break
 
             if last_nl != -1:
                 chunk = buf[: last_nl + 1]
                 remainder = buf[last_nl + 1 :]
+            elif last_cr != -1:
+                chunk = buf[: last_cr + 1].replace(b"\r", b"\n")
+                remainder = buf[last_cr + 1 :]
             elif eof:
                 chunk = buf
                 remainder = b""
+                if b"\n" not in chunk and b"\r" in chunk:
+                    chunk = chunk.replace(b"\r", b"\n")
             else:
-                # Line exceeds _MAX_LINE_BYTES: process bounded overlapping window
-                cut = len(buf) - _LINE_OVERLAP_BYTES
-                if encoding == "utf-8":
-                    cut = _utf8_safe_cut(buf, cut)
-                # Avoid splitting a \r\n sequence right at the window cut
-                if cut > 0 and buf[cut - 1] == 13:
-                    cut -= 1
+                # Single line exceeds _MAX_LINE_BYTES: process bounded window.
+                # Final split_at / remainder is chosen after scanning matches so
+                # long matches straddling the default cut are not dropped.
                 chunk = buf
-                remainder = buf[cut:]
-                split_at = cut
+                remainder = b""
                 is_window = True
 
-        # Handle classic Mac CR-only files (no \n anywhere in chunk)
-        if not is_window and b"\n" not in chunk and b"\r" in chunk:
-            if not eof and chunk.endswith(b"\r"):
-                remainder = b"\r" + remainder
-                chunk = chunk[:-1]
-            chunk = chunk.replace(b"\r", b"\n")
-
-        if pending_after and not in_long_line:
-            pending_after = _fulfill_pending_after_bytes(chunk, pending_after, encoding)
+        # Handle context hand-off around windowed lines and chunk boundaries.
+        if context_lines > 0:
+            if not in_long_line and is_window:
+                long_line_head = _decode_context_slice(
+                    chunk,
+                    0,
+                    len(chunk),
+                    encoding,
+                    max_chars=_WINDOW_CONTEXT_HEAD_CHARS,
+                    force_ellipsis=True,
+                )
+                if pending_after:
+                    pending_after = _fulfill_pending_after_single(
+                        long_line_head, pending_after
+                    )
+            elif not in_long_line and not is_window:
+                if pending_after:
+                    pending_after = _fulfill_pending_after_bytes(
+                        chunk, pending_after, encoding
+                    )
+            elif in_long_line and not is_window:
+                first_nl = chunk.find(b"\n")
+                if pending_after and first_nl != -1 and first_nl + 1 < len(chunk):
+                    pending_after = _fulfill_pending_after_bytes(
+                        chunk[first_nl + 1 :], pending_after, encoding
+                    )
+                if long_line_pending_after:
+                    after_long = (
+                        _extract_context_after(chunk, first_nl, context_lines, encoding)
+                        if first_nl != -1
+                        else []
+                    )
+                    rem_after_long = context_lines - len(after_long)
+                    for m in long_line_pending_after:
+                        m["context_after"] = list(after_long)
+                        if rem_after_long > 0:
+                            pending_after.append((m, rem_after_long))
+                    long_line_pending_after.clear()
 
         spans = find_candidate_line_spans(chunk, compiled, encoding)
+        earliest_discarded_char: Optional[int] = None
+        window_line_str = ""
+        window_safe_end = -1
 
         def _filter_window_matches(
             raw_matches: List[Dict], line_char_len: int
         ) -> List[Dict]:
+            nonlocal earliest_discarded_char, window_safe_end
             if not is_window and not in_long_line:
                 return raw_matches
-            safe_margin = min(256, max(16, _LINE_OVERLAP_BYTES // 8))
+            safe_margin = min(
+                256, max(16, _LINE_OVERLAP_BYTES // 8), max(1, line_char_len // 4)
+            )
             safe_end = (
                 long_line_col_offset + line_char_len - safe_margin
                 if is_window
                 else None
             )
+            if safe_end is not None:
+                window_safe_end = safe_end
             filtered: List[Dict] = []
             for m in raw_matches:
                 pt = m["type"]
+                if in_long_line and m["end"] <= long_line_prev_safe_end:
+                    continue
                 if safe_end is not None and m["end"] > safe_end:
+                    local_start = m["start"] - long_line_col_offset
+                    if (
+                        earliest_discarded_char is None
+                        or local_start < earliest_discarded_char
+                    ):
+                        earliest_discarded_char = local_start
                     continue
                 prev_end = long_line_max_end.get(pt, -1)
                 if m["start"] < prev_end:
@@ -379,6 +594,8 @@ def _search_fd_bytes(
                 filtered.append(m)
             return filtered
 
+        first_override = long_line_head if (in_long_line and not is_window) else None
+
         if spans is None:
             # Fallback: decode all lines (e.g. non-ASCII case-insensitive text)
             text = chunk.decode(encoding, errors="replace")
@@ -387,7 +604,10 @@ def _search_fd_bytes(
                 raw_lines.pop()
             for idx, raw_line in enumerate(raw_lines):
                 line_str = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+                if is_window and idx == 0:
+                    window_line_str = line_str
                 cur_line = line_num + idx
+                is_long_piece = (in_long_line or is_window) and idx == 0
                 col_off = long_line_col_offset if (in_long_line and idx == 0) else 0
                 line_matches = _match_line(
                     line_str, compiled, cur_line, col_offset=col_off
@@ -395,41 +615,77 @@ def _search_fd_bytes(
                 if idx == 0 and line_matches:
                     line_matches = _filter_window_matches(line_matches, len(line_str))
                 if line_matches and context_lines > 0:
-                    before_start = max(0, idx - context_lines)
-                    before_local = [
-                        (ln[:-1] if ln.endswith("\r") else ln)
-                        for ln in raw_lines[before_start:idx]
-                    ]
-                    if len(before_local) < context_lines and prev_lines:
-                        need = context_lines - len(before_local)
-                        before_local = list(prev_lines)[-need:] + before_local
-                    after_local = [
-                        (ln[:-1] if ln.endswith("\r") else ln)
-                        for ln in raw_lines[idx + 1 : idx + 1 + context_lines]
-                    ]
+                    if is_long_piece:
+                        before_local = list(prev_lines)
+                    else:
+                        before_start = max(0, idx - context_lines)
+                        before_local = []
+                        for bi in range(before_start, idx):
+                            if bi == 0 and first_override is not None:
+                                before_local.append(first_override)
+                            else:
+                                ln = raw_lines[bi]
+                                ln = ln[:-1] if ln.endswith("\r") else ln
+                                before_local.append(_truncate_context_line(ln))
+                        if len(before_local) < context_lines and prev_lines:
+                            need = context_lines - len(before_local)
+                            before_local = list(prev_lines)[-need:] + before_local
+                    if is_window:
+                        after_local = []
+                    else:
+                        after_local = [
+                            _truncate_context_line(ln[:-1] if ln.endswith("\r") else ln)
+                            for ln in raw_lines[idx + 1 : idx + 1 + context_lines]
+                        ]
                     rem_after = context_lines - len(after_local)
                     for m in line_matches:
-                        m["context_line"] = line_str
+                        m["context_line"] = _make_context_line(
+                            line_str,
+                            m["start"] - col_off,
+                            m["end"] - col_off,
+                            has_prefix=(in_long_line and idx == 0),
+                            has_suffix=is_window,
+                        )
                         m["context_before"] = list(before_local)
                         m["context_after"] = list(after_local)
-                        if rem_after > 0 and not is_window:
+                        if is_window:
+                            long_line_pending_after.append(m)
+                        elif rem_after > 0:
                             pending_after.append((m, rem_after))
                 matches.extend(line_matches)
             if not is_window:
                 if context_lines > 0:
-                    prev_lines.extend(
-                        (ln[:-1] if ln.endswith("\r") else ln)
-                        for ln in raw_lines[-context_lines:]
-                    )
+                    start_idx = max(0, len(raw_lines) - context_lines)
+                    for bi in range(start_idx, len(raw_lines)):
+                        if bi == 0 and first_override is not None:
+                            prev_lines.append(first_override)
+                        else:
+                            ln = raw_lines[bi]
+                            ln = ln[:-1] if ln.endswith("\r") else ln
+                            prev_lines.append(_truncate_context_line(ln))
                 line_num += len(raw_lines)
                 in_long_line = False
                 long_line_col_offset = 0
                 long_line_max_end.clear()
+                long_line_prev_safe_end = -1
+                long_line_head = None
             else:
-                in_long_line = True
-                long_line_col_offset += len(
+                split_at = _compute_window_split_bytes(
+                    chunk,
+                    window_line_str,
+                    encoding,
+                    compiled,
+                    earliest_discarded_char,
+                )
+                remainder = chunk[split_at:]
+                new_offset = long_line_col_offset + len(
                     chunk[:split_at].decode(encoding, errors="replace")
                 )
+                long_line_prev_safe_end = (
+                    window_safe_end if window_safe_end >= 0 else new_offset
+                )
+                long_line_col_offset = new_offset
+                in_long_line = True
         else:
             # Fast path: only decode and run regexes on candidate lines
             if spans:
@@ -442,6 +698,8 @@ def _search_fd_bytes(
                         lend - 1 if (lend > lstart and chunk[lend - 1] == 13) else lend
                     )
                     line_str = chunk[lstart:raw_end].decode(encoding, errors="replace")
+                    if is_window and lstart == 0:
+                        window_line_str = line_str
                     col_off = (
                         long_line_col_offset if (in_long_line and lstart == 0) else 0
                     )
@@ -455,9 +713,14 @@ def _search_fd_bytes(
                     if line_matches and context_lines > 0:
                         ctx_before = (
                             list(prev_lines)
-                            if (in_long_line and lstart == 0)
+                            if ((in_long_line or is_window) and lstart == 0)
                             else _extract_context_before(
-                                chunk, lstart, context_lines, prev_lines, encoding
+                                chunk,
+                                lstart,
+                                context_lines,
+                                prev_lines,
+                                encoding,
+                                first_line_override=first_override,
                             )
                         )
                         ctx_after = (
@@ -469,43 +732,118 @@ def _search_fd_bytes(
                         )
                         rem_after = context_lines - len(ctx_after)
                         for m in line_matches:
-                            m["context_line"] = line_str
+                            m["context_line"] = _make_context_line(
+                                line_str,
+                                m["start"] - col_off,
+                                m["end"] - col_off,
+                                has_prefix=(in_long_line and lstart == 0),
+                                has_suffix=is_window,
+                            )
                             m["context_before"] = list(ctx_before)
                             m["context_after"] = list(ctx_after)
-                            if rem_after > 0 and not is_window:
+                            if is_window:
+                                long_line_pending_after.append(m)
+                            elif rem_after > 0:
                                 pending_after.append((m, rem_after))
                     matches.extend(line_matches)
 
                 if not is_window:
                     if context_lines > 0:
-                        _update_tail_lines(chunk, prev_lines, context_lines, encoding)
+                        _update_tail_lines(
+                            chunk,
+                            prev_lines,
+                            context_lines,
+                            encoding,
+                            first_line_override=first_override,
+                        )
                     line_num = cur_line + chunk.count(b"\n", cur_offset)
                     in_long_line = False
                     long_line_col_offset = 0
                     long_line_max_end.clear()
+                    long_line_prev_safe_end = -1
+                    long_line_head = None
                 else:
-                    in_long_line = True
-                    long_line_col_offset += len(
+                    split_at = _compute_window_split_bytes(
+                        chunk,
+                        window_line_str,
+                        encoding,
+                        compiled,
+                        earliest_discarded_char,
+                    )
+                    remainder = chunk[split_at:]
+                    new_offset = long_line_col_offset + len(
                         chunk[:split_at].decode(encoding, errors="replace")
                     )
+                    long_line_prev_safe_end = (
+                        window_safe_end if window_safe_end >= 0 else new_offset
+                    )
+                    long_line_col_offset = new_offset
+                    in_long_line = True
             else:
                 # Zero candidate hits in this entire chunk
                 if not is_window:
                     if context_lines > 0:
-                        _update_tail_lines(chunk, prev_lines, context_lines, encoding)
+                        _update_tail_lines(
+                            chunk,
+                            prev_lines,
+                            context_lines,
+                            encoding,
+                            first_line_override=first_override,
+                        )
                     line_num += chunk.count(b"\n")
                     in_long_line = False
                     long_line_col_offset = 0
                     long_line_max_end.clear()
+                    long_line_prev_safe_end = -1
+                    long_line_head = None
                 else:
-                    in_long_line = True
-                    long_line_col_offset += len(
+                    split_at = _compute_window_split_bytes(
+                        chunk,
+                        "",
+                        encoding,
+                        compiled,
+                        None,
+                    )
+                    remainder = chunk[split_at:]
+                    new_offset = long_line_col_offset + len(
                         chunk[:split_at].decode(encoding, errors="replace")
                     )
+                    long_line_prev_safe_end = new_offset
+                    long_line_col_offset = new_offset
+                    in_long_line = True
 
         buf = remainder
 
     return matches
+
+
+def _compute_window_split_text(
+    text: str,
+    max_chars: int,
+    overlap_chars: int,
+    compiled: CompiledSearch,
+    earliest_discarded_char: Optional[int],
+) -> int:
+    """Choose the char offset where the next text window starts with progress."""
+    max_overlap = max(1, (max_chars * 3) // 4)
+    eff_overlap = min(overlap_chars, max_overlap)
+    default_cut = max(1, len(text) - eff_overlap)
+    min_cut = max(1, len(text) - max_overlap)
+    cut = default_cut
+
+    if earliest_discarded_char is not None:
+        target_char = max(0, earliest_discarded_char - _WINDOW_LOOKBEHIND_MARGIN)
+        if target_char < cut:
+            cut = target_char
+
+    if "email" in compiled.pattern_types and cut > min_cut and cut < len(text):
+        if text[cut - 1] in _EMAIL_LOCAL_CHARS and text[cut] in _EMAIL_LOCAL_CHARS:
+            pos = cut
+            while pos > min_cut and text[pos - 1] in _EMAIL_LOCAL_CHARS:
+                pos -= 1
+            cut = max(min_cut, pos - _WINDOW_LOOKBEHIND_MARGIN)
+
+    return max(1, max(min_cut, cut))
 
 
 def _search_fd_text(
@@ -531,8 +869,13 @@ def _search_fd_text(
     in_long_line = False
     long_line_col_offset = 0
     long_line_max_end: Dict[str, int] = {}
-    max_chars = _MAX_LINE_BYTES // 2
-    overlap_chars = _LINE_OVERLAP_BYTES // 2
+    long_line_prev_safe_end = -1
+    long_line_head: Optional[str] = None
+    long_line_pending_after: List[Dict] = []
+    max_chars = max(64, _MAX_LINE_BYTES // 2)
+    overlap_chars = max(32, _LINE_OVERLAP_BYTES // 2)
+    if compiled.text_pattern is not None:
+        overlap_chars = max(overlap_chars, len(compiled.text_pattern) + 64)
 
     while True:
         if raw is None:
@@ -555,15 +898,12 @@ def _search_fd_text(
             continue
 
         # Normalize \r\n and standalone \r
+        trailing_cr = ""
         if "\r" in text:
             if not eof and text.endswith("\r"):
-                carry = "\r"
+                trailing_cr = "\r"
                 text = text[:-1]
-            else:
-                carry = ""
             text = text.replace("\r\n", "\n").replace("\r", "\n")
-        else:
-            carry = ""
 
         is_window = False
         if eof:
@@ -575,70 +915,119 @@ def _search_fd_text(
             last_nl = text.rfind("\n")
             if last_nl != -1:
                 lines = text[:last_nl].split("\n")
-                next_carry = text[last_nl + 1 :] + carry
+                next_carry = text[last_nl + 1 :] + trailing_cr
             elif len(text) >= max_chars:
-                cut = len(text) - overlap_chars
                 lines = [text]
-                next_carry = text[cut:] + carry
+                next_carry = ""
                 is_window = True
             else:
-                carry = text + carry
+                carry = text + trailing_cr
                 continue
 
-        carry = next_carry
-
         for idx, line_str in enumerate(lines):
-            if pending_after and not (in_long_line and idx == 0):
-                still_pending: List[Tuple[Dict, int]] = []
-                for m, rem in pending_after:
-                    m["context_after"].append(line_str)
-                    if rem > 1:
-                        still_pending.append((m, rem - 1))
-                pending_after = still_pending
+            if is_window:
+                if context_lines > 0 and not in_long_line:
+                    long_line_head = _truncate_context_line(
+                        line_str[:_WINDOW_CONTEXT_HEAD_CHARS],
+                        max_chars=_WINDOW_CONTEXT_HEAD_CHARS,
+                        force_ellipsis=True,
+                    )
+                    if pending_after:
+                        pending_after = _fulfill_pending_after_single(
+                            long_line_head, pending_after
+                        )
+            elif pending_after and not (in_long_line and idx == 0):
+                pending_after = _fulfill_pending_after_single(
+                    _truncate_context_line(line_str), pending_after
+                )
 
             col_off = long_line_col_offset if (in_long_line and idx == 0) else 0
             line_matches = _match_line(line_str, compiled, line_num, col_offset=col_off)
-            if (is_window or in_long_line) and idx == 0 and line_matches:
-                safe_margin = min(256, max(16, overlap_chars // 4))
+            earliest_discarded_char: Optional[int] = None
+            safe_end: Optional[int] = None
+            if (is_window or in_long_line) and idx == 0:
+                safe_margin = min(
+                    256,
+                    max(16, overlap_chars // 4),
+                    max(1, len(line_str) // 4),
+                )
                 safe_end = (
                     long_line_col_offset + len(line_str) - safe_margin
                     if is_window
                     else None
                 )
-                filtered: List[Dict] = []
-                for m in line_matches:
-                    pt = m["type"]
-                    if safe_end is not None and m["end"] > safe_end:
-                        continue
-                    prev_end = long_line_max_end.get(pt, -1)
-                    if m["start"] < prev_end:
-                        continue
-                    if m["end"] > prev_end:
-                        long_line_max_end[pt] = m["end"]
-                    filtered.append(m)
-                line_matches = filtered
+                if line_matches:
+                    filtered: List[Dict] = []
+                    for m in line_matches:
+                        pt = m["type"]
+                        if in_long_line and m["end"] <= long_line_prev_safe_end:
+                            continue
+                        if safe_end is not None and m["end"] > safe_end:
+                            local_start = m["start"] - long_line_col_offset
+                            if (
+                                earliest_discarded_char is None
+                                or local_start < earliest_discarded_char
+                            ):
+                                earliest_discarded_char = local_start
+                            continue
+                        prev_end = long_line_max_end.get(pt, -1)
+                        if m["start"] < prev_end:
+                            continue
+                        if m["end"] > prev_end:
+                            long_line_max_end[pt] = m["end"]
+                        filtered.append(m)
+                    line_matches = filtered
 
             if line_matches and context_lines > 0:
                 ctx_before = list(prev_lines)
                 for m in line_matches:
-                    m["context_line"] = line_str
+                    m["context_line"] = _make_context_line(
+                        line_str,
+                        m["start"] - col_off,
+                        m["end"] - col_off,
+                        has_prefix=(in_long_line and idx == 0),
+                        has_suffix=is_window,
+                    )
                     m["context_before"] = list(ctx_before)
                     m["context_after"] = []
-                    if not is_window:
+                    if is_window:
+                        long_line_pending_after.append(m)
+                    else:
                         pending_after.append((m, context_lines))
             matches.extend(line_matches)
 
             if not is_window:
                 if context_lines > 0:
-                    prev_lines.append(line_str)
+                    if in_long_line and idx == 0:
+                        if long_line_pending_after:
+                            for m in long_line_pending_after:
+                                pending_after.append((m, context_lines))
+                            long_line_pending_after.clear()
+                        prev_lines.append(
+                            long_line_head
+                            if long_line_head is not None
+                            else _truncate_context_line(line_str)
+                        )
+                    else:
+                        prev_lines.append(_truncate_context_line(line_str))
                 line_num += 1
                 in_long_line = False
                 long_line_col_offset = 0
                 long_line_max_end.clear()
+                long_line_prev_safe_end = -1
+                long_line_head = None
             else:
+                cut = _compute_window_split_text(
+                    text, max_chars, overlap_chars, compiled, earliest_discarded_char
+                )
+                next_carry = text[cut:] + trailing_cr
                 in_long_line = True
-                long_line_col_offset += len(text) - overlap_chars
+                long_line_prev_safe_end = (
+                    safe_end if safe_end is not None else (long_line_col_offset + cut)
+                )
+                long_line_col_offset += cut
 
+        carry = next_carry
         if eof and not carry:
             break
 

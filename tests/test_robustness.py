@@ -179,6 +179,104 @@ def test_very_long_lines_windowing_utf8_and_utf16(tmp_path: Path, monkeypatch):
     assert search_file(emoji_path, "email") == find_pattern_matches(content, "email")
 
 
+def test_cr_only_file_exceeding_max_line_bytes(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(core, "_CHUNK_BYTES", 128)
+    monkeypatch.setattr(core, "_MAX_LINE_BYTES", 512)
+    monkeypatch.setattr(core, "_LINE_OVERLAP_BYTES", 128)
+
+    lines = [f"row {i} user{i}@example.com" for i in range(60)]
+    payload = ("\r".join(lines) + "\r").encode("utf-8")
+    assert len(payload) > core._MAX_LINE_BYTES
+    path = tmp_path / "big_cr.txt"
+    path.write_bytes(payload)
+
+    got = search_file(path, "email", context_lines=1)
+    assert len(got) == 60
+    assert [m["line"] for m in got] == list(range(1, 61))
+    assert got[0]["start"] == len("row 0 ")
+    assert got[1]["context_before"] == ["row 0 user0@example.com"]
+    assert got[1]["context_line"] == "row 1 user1@example.com"
+    assert got[1]["context_after"] == ["row 2 user2@example.com"]
+    assert got[-1]["context_after"] == []
+
+
+def test_long_matches_crossing_window_cut_utf8_and_utf16(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(core, "_CHUNK_BYTES", 256)
+    monkeypatch.setattr(core, "_MAX_LINE_BYTES", 2048)
+    monkeypatch.setattr(core, "_LINE_OVERLAP_BYTES", 256)
+
+    # Match longer than overlap crossing window boundary in UTF-8 and UTF-16
+    long_url = "https://example.com/" + ("a" * 600)
+    long_email = ("b" * 500) + "@example.com"
+    long_text = "Q" * 500
+
+    for enc in ("utf-8", "utf-16"):
+        unit = 1 if enc == "utf-8" else 2
+        cut = (core._MAX_LINE_BYTES // unit) - (core._LINE_OVERLAP_BYTES // unit)
+        for token, ptype, tp in (
+            (long_url, "url", None),
+            (long_email, "email", None),
+            (long_text, "text", long_text),
+        ):
+            pre = "x " * ((cut - 100) // 2)
+            line = f"{pre} {token} " + ("y " * 800)
+            content = f"head\n{line}\ntail\n"
+            path = tmp_path / f"long_{enc}_{ptype}.txt"
+            path.write_bytes(content.encode(enc))
+            got = search_file(
+                path, ptype, text_pattern=tp, case_sensitive=(tp is not None)
+            )
+            exp = find_pattern_matches(
+                content, ptype, text_pattern=tp, case_sensitive=(tp is not None)
+            )
+            assert got == exp, f"Failed for {enc} {ptype}"
+
+    # Match longer than the entire window must still terminate (forward progress)
+    giant_url = "https://example.com/" + ("z" * 4000)
+    giant_path = tmp_path / "giant_url.txt"
+    giant_path.write_text(f"{giant_url}\n", encoding="utf-8")
+    search_file(giant_path, "url")
+
+
+def test_long_line_context_after_and_length_cap(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(core, "_CHUNK_BYTES", 256)
+    monkeypatch.setattr(core, "_MAX_LINE_BYTES", 2048)
+    monkeypatch.setattr(core, "_LINE_OVERLAP_BYTES", 256)
+
+    for enc in ("utf-8", "utf-16"):
+        mega = "a@b.io " + ("x " * 2500) + "z@y.io"
+        content = f"before1\nbefore2\n{mega}\nafter1\nafter2\n"
+        path = tmp_path / f"ctx_{enc}.txt"
+        path.write_bytes(content.encode(enc))
+
+        got = search_file(path, "email", context_lines=2)
+        assert [m["match"] for m in got] == ["a@b.io", "z@y.io"]
+        for m in got:
+            assert m["line"] == 3
+            assert m["context_before"] == ["before1", "before2"]
+            assert m["context_after"] == ["after1", "after2"]
+            assert len(m["context_line"]) < 1000
+            assert m["match"] in m["context_line"]
+
+        # Matches on lines adjacent to a mega-line also get bounded context
+        content_adj = f"lead@example.com\n{mega}\ntrail@example.com\n"
+        adj_path = tmp_path / f"ctx_adj_{enc}.txt"
+        adj_path.write_bytes(content_adj.encode(enc))
+        adj = search_file(adj_path, "email", context_lines=2)
+        lead_match = adj[0]
+        trail_match = adj[-1]
+        assert lead_match["match"] == "lead@example.com"
+        assert len(lead_match["context_after"]) == 2
+        assert lead_match["context_after"][1] == "trail@example.com"
+        assert (
+            len(lead_match["context_after"][0]) <= core._WINDOW_CONTEXT_HEAD_CHARS + 3
+        )
+        assert trail_match["match"] == "trail@example.com"
+        assert len(trail_match["context_before"]) == 2
+        assert trail_match["context_before"][0] == "lead@example.com"
+        assert trail_match["context_before"][1].startswith("a@b.io ")
+
+
 def test_streaming_matches_reference_in_memory_parity(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(core, "_CHUNK_BYTES", 128)
     tokens = [
