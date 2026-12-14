@@ -438,42 +438,77 @@ class TestPatternMatching:
     def test_email_precision_and_punycode(self):
         text = (
             "Valid: user@example.com. foo@bar.xn--p1ai\n"
-            "Invalid: user..name@example.com user.@example.com "
-            ".user@example.com user@-example.com user@example-.com "
-            "user@example.com-extra\n"
+            "Suffix/prefix: see...john@example.com café.owner@example.com "
+            "list:-alice@example.com -bob@example.com user@example.com-foo "
+            ".lead@example.com john..doe@example.com\n"
+            "Invalid: user.@example.com user@-example.com user@example-.com "
+            "user@example.c0m\n"
         )
         matches = [m["match"] for m in find_pattern_matches(text, pattern_type="email")]
-        assert matches == ["user@example.com", "foo@bar.xn--p1ai"]
+        assert matches == [
+            "user@example.com",
+            "foo@bar.xn--p1ai",
+            "john@example.com",
+            "owner@example.com",
+            "alice@example.com",
+            "bob@example.com",
+            "user@example.com",
+            "lead@example.com",
+            "doe@example.com",
+        ]
 
     def test_url_punctuation_csv_json_and_hosts(self):
         text = (
             "See (https://example.com/path) and [link](https://example.com/doc).\n"
+            "Brackets: [https://example.com/in-br] {https://example.com/in-brace}\n"
             '{"url":"https://example.com/api?a=1&b=2#top","next":1}\n'
-            "alice@example.org,https://example.com/profile,192.168.1.1\n"
+            'alice@example.org,"https://example.com/profile",192.168.1.1\n'
             "https://example.com?q=search https://example.com#frag\n"
+            "Did you visit https://example.com? Or https://example.com/index.html. "
+            "Or https://example.com/a,b,c, next!\n"
             "http://localhost:8080/api http://127.0.0.1:8080/health\n"
             "https://en.wikipedia.org/wiki/Python_(lang)\n"
+            "https://example.com/a,b,c\n"
+            "https://www.google.com/maps/@37.77,-122.41,15z\n"
+            "See https://en.wikipedia.org/wiki/Washington,_D.C. for details.\n"
+            "https://example.com/?a[]=1&a[]=2 https://example.com?a[]=1\n"
+            "https://api.example.com/v1/items/{id} https://example.com/foo|bar\n"
             "Bad: https://...com https://-bad-.com mywww.example.com\n"
         )
         matches = [m["match"] for m in find_pattern_matches(text, pattern_type="url")]
         assert matches == [
             "https://example.com/path",
             "https://example.com/doc",
+            "https://example.com/in-br",
+            "https://example.com/in-brace",
             "https://example.com/api?a=1&b=2#top",
             "https://example.com/profile",
             "https://example.com?q=search",
             "https://example.com#frag",
+            "https://example.com",
+            "https://example.com/index.html",
+            "https://example.com/a,b,c",
             "http://localhost:8080/api",
             "http://127.0.0.1:8080/health",
             "https://en.wikipedia.org/wiki/Python_(lang)",
+            "https://example.com/a,b,c",
+            "https://www.google.com/maps/@37.77,-122.41,15z",
+            "https://en.wikipedia.org/wiki/Washington,_D.C.",
+            "https://example.com/?a[]=1&a[]=2",
+            "https://example.com?a[]=1",
+            "https://api.example.com/v1/items/{id}",
+            "https://example.com/foo|bar",
         ]
 
-    def test_date_boundaries_and_month_names(self):
+    def test_date_boundaries_and_month_names(self, tmp_path):
+        from pattern_seek.core import search_file
+
         text = (
             "Valid: 2023-01-15T12:30:00Z v1-2023-01-15.log Sept 15, 2023 15 Sep 2023\n"
             "Invalid: 123456-01-15 2023-01-15999 1234-56-7890 "
             "2023-13-15 01/32/2023 00/00/0000 "
             "Maybe 15, 2023 Janitor 12, 2023 Marching 1, 2023 Decade 5 2023\n"
+            "Non-ASCII digits: ２０２３-01-15 01/15/٢٠٢٣\n"
         )
         matches = [m["match"] for m in find_pattern_matches(text, pattern_type="date")]
         assert matches == [
@@ -482,6 +517,11 @@ class TestPatternMatching:
             "Sept 15, 2023",
             "15 Sep 2023",
         ]
+        # Verify file search and in-memory search agree on non-ASCII digits
+        p = tmp_path / "udigits.txt"
+        p.write_text("due ２０２３-01-15 and 01/15/٢٠٢٣\n", encoding="utf-8")
+        assert find_pattern_matches(p.read_text(encoding="utf-8"), "date") == []
+        assert search_file(p, "date") == []
 
     def test_guid_rejects_mixed_hyphens(self):
         text = (
@@ -514,10 +554,14 @@ class TestPatternMatching:
             ("email", "a." * 25000 + " x@example.com"),
             ("email", "a@" + "a." * 25000 + "1"),
             ("email", "a-" * 25000),
+            ("email", "a.-" * 20000),
+            ("email", "a-." * 20000),
             ("url", "www.-" * 10000),
             ("url", "www.1." * 10000),
             ("url", "https://example.com/" + "." * 50000 + " "),
             ("url", "https://example.com/" + ".(" * 20000 + " "),
+            ("url", "https://example.com/" + "([" * 20000 + " "),
+            ("url", "https://example.com/" + "a,b" * 20000 + "."),
             ("ip", "1234:" * 10000 + "!"),
             ("ip", "fe80::" + "1:" * 10000 + "%eth0"),
             ("guid", "deadbeef-" * 10000),

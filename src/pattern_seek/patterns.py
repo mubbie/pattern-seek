@@ -289,6 +289,8 @@ def find_candidate_line_spans(
         elif pt == "text":
             if compiled.text_multiline:
                 continue
+            if compiled.text_pattern is not None and "\ufffd" in compiled.text_pattern:
+                return None
             if compiled.case_sensitive:
                 text_needle = (
                     compiled.text_latin1
