@@ -58,6 +58,7 @@ def find_pattern_matches(
     if isinstance(pattern_type, str):
         pattern_type = [pattern_type]
         
+    patterns = COMPILED_PATTERNS.copy()
     # if text search is requested, create a pattern for it
     if "text" in pattern_type and text_pattern:
         if whole_word:
@@ -67,24 +68,20 @@ def find_pattern_matches(
             
         # Compile with appropriate flags
         flags = 0 if case_sensitive else re.IGNORECASE
-        COMPILED_PATTERNS["text"] = re.compile(text_search_pattern, flags)
+        patterns["text"] = re.compile(text_search_pattern, flags)
     elif "text" in pattern_type and not text_pattern:
         raise ValueError("Text pattern must be provided when searching for 'text'")
         
         
-    # Validate pattern types
-     # Validate pattern types
     for pt in pattern_type:
-        if pt not in COMPILED_PATTERNS and pt != "text":
+        if pt not in patterns:
             raise ValueError(f"Unknown pattern type: {pt}")
-        if pt == "text" and pt not in COMPILED_PATTERNS:
-            raise ValueError("Text pattern must be provided when searching for 'text'")
-    
+
     # Process text line by line
     lines = text.splitlines()
     for line_idx, line in enumerate(lines):
         for pt in pattern_type:
-            for match in COMPILED_PATTERNS[pt].finditer(line):
+            for match in patterns[pt].finditer(line):
                 result = {
                     "type": pt,
                     "match": match.group(0),

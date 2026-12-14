@@ -22,20 +22,25 @@ def format_matches(
     include_file_info: bool = False
 ) -> str:
     result = []
+    reset = Style.RESET_ALL if colored else ""
+    bright = Style.BRIGHT if colored else ""
+    white = Fore.WHITE if colored else ""
+    red = Fore.RED if colored else ""
+    yellow = Fore.YELLOW if colored else ""
     
     # Check if we're dealing with file matches
     if include_file_info:
         for file_entry in matches:
             file_path = file_entry["file"]
-            result.append(f"\n{Fore.WHITE}{Style.BRIGHT}File: {file_path}{Style.RESET_ALL}")
+            result.append(f"\n{white}{bright}File: {file_path}{reset}")
             
             if "error" in file_entry:
-                result.append(f"  {Fore.RED}Error: {file_entry['error']}{Style.RESET_ALL}")
+                result.append(f"  {red}Error: {file_entry['error']}{reset}")
                 continue
                 
             file_matches = file_entry["matches"]
             if not file_matches:
-                result.append(f"  {Fore.YELLOW}No matches found{Style.RESET_ALL}")
+                result.append(f"  {yellow}No matches found{reset}")
                 continue
                 
             # Format matches for this file
@@ -49,7 +54,6 @@ def format_matches(
         for match in matches:
             # Get match color based on type
             color = COLOR_MAP.get(match["type"], COLOR_MAP["default"]) if colored else ""
-            reset = Style.RESET_ALL if colored else ""
             
             # Add context before match if available
             if "context_before" in match:
@@ -60,37 +64,15 @@ def format_matches(
             # Get the full line if available
             line_num = match["line"]
             match_text = match["match"]
-            line_content = None
-            
-            # If we have context information, try to extract the original line
-            if "context_before" in match or "context_after" in match:
-                all_context_lines = []
-                if "context_before" in match:
-                    all_context_lines.extend(match["context_before"])
-                
-                # The current line should be at this position
-                current_line_idx = len(match.get("context_before", []))
-                if "context_line" in match:
-                    # Use the stored context line if available
-                    line_content = match["context_line"]
-                else:
-                    # Try to find the match in context lines
-                    for i, line in enumerate(all_context_lines):
-                        if match_text in line:
-                            line_content = line
-                            break
-            
-            # If we couldn't find the original line, just use the match text
-            if line_content is None:
-                line_content = match_text
-            
-            # Highlight the match in the line
-            start = line_content.find(match_text)
+            line_content = match.get("context_line", match_text)
+            start = match.get("start", 0) if "context_line" in match else 0
+            if not line_content.startswith(match_text, start):
+                start = line_content.find(match_text)
             if start >= 0:
                 end = start + len(match_text)
                 highlighted = (
                     line_content[:start] + 
-                    f"{color}{Style.BRIGHT}{match_text}{reset}" + 
+                    f"{color}{bright}{match_text}{reset}" +
                     line_content[end:]
                 )
                 result.append(f"Line {line_num}: {highlighted}")
@@ -113,7 +95,7 @@ def print_matches(
     matches: Union[List[Dict], List[Dict[str, Union[str, List[Dict]]]]],
     colored: bool = True,
     include_file_info: bool = False,
-    output: TextIO = sys.stdout
+    output: Optional[TextIO] = None
 ) -> None:
     """
     Print formatted search matches to the specified output.

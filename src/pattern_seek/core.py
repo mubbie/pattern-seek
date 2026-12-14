@@ -84,28 +84,19 @@ def search_files(
         A list of dictionaries, one per file, containing file path and matches
     """
     
-    # Handle single path
-    if isinstance(path, str):
-        # Check if the path is a directory
-        if os.path.isdir(path):
-            # Search all files in the directory
-            file_paths = [
-                os.path.join(path, f) for f in os.listdir(path)
-                if os.path.isfile(os.path.join(path, f))
-            ]
-        # Check if the path contains wildcards
-        elif any(c in path for c in ['*', '?', '[']):
-            # Expand wildcards
-            file_paths = glob.glob(path)
-        # Single file
-        elif os.path.isfile(path):
-            file_paths = [path]
+    file_paths = []
+    for entry in [path] if isinstance(path, str) else path:
+        if os.path.isdir(entry):
+            for root, dirs, files in os.walk(entry):
+                dirs.sort()
+                file_paths.extend(os.path.join(root, name) for name in sorted(files))
+        elif os.path.isfile(entry):
+            file_paths.append(entry)
+        elif glob.has_magic(entry):
+            file_paths.extend(sorted(glob.glob(entry)))
         else:
-            raise ValueError(f"Path not found: {path}")
-    # Handle list of paths
-    else:
-        file_paths = path
-        
+            raise ValueError(f"Path not found: {entry}")
+
     # Process each file
     results = []
     for file_path in file_paths:
