@@ -8,10 +8,14 @@ As the project evolves, I'll add more features, improve the code, tests, and doc
 
 ## Supported files
 
-Search UTF-8 text, including CSV, logs, source code and Markdown. Each line is
-searched as text. CSV fields are not parsed individually. Convert PDFs, Word
-documents, spreadsheets and non-UTF-8 files to UTF-8 text before searching.
-A directory search includes nested files without following directory symlinks.
+Search plain text files, including CSV, logs, source code and Markdown. Each
+line is searched as text; CSV fields are not parsed individually. Files are
+streamed in bounded memory rather than read wholly into RAM, and binary or
+non-regular files (such as FIFOs and devices) are skipped automatically. UTF-8,
+UTF-16, UTF-32 and Latin-1 encodings are supported, and invalid UTF-8 bytes are
+tolerated without aborting the search. Convert PDFs, Word documents and
+spreadsheets to text before searching. A directory search includes nested files
+without following directory symlinks.
 
 ## Features
 
@@ -33,7 +37,7 @@ A directory search includes nested files without following directory symlinks.
 
 ### Prerequisites
 
-- Python 3.8 or higher
+- Python 3.10 or higher
 
 ### Install from source
 
@@ -47,7 +51,13 @@ python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install the package
+pip install .
+
+# Or install in editable mode for development
 pip install -e .
+
+# Or install as an isolated CLI tool with uv
+uv tool install .
 ```
 
 ## Usage
@@ -94,6 +104,7 @@ pattern-seek --help
 | `--whole-word` | `-w` | Match whole words only for text search |
 | `--context` | `-C` | Number of context lines to include before and after matches |
 | `--no-color` |  | Disable colored output |
+| `--workers` | `-j` | Number of worker processes for multi-file searches (default: 1) |
 | `--help` | `-h` | Show help message |
 
 ### Examples

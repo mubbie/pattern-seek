@@ -33,7 +33,7 @@ In order of priority, going from simplest to most complex:
 
 ## Release Plan
 
-### Iniitial Releases
+### Initial Releases
 
 - v0.1.0 - Pattern-based search
   - Basic pattern matching (GUID, email, date, URL, IP)
