@@ -3,6 +3,7 @@ import concurrent.futures
 import glob
 import os
 import re
+import signal
 import stat
 import sys
 from collections import deque
@@ -1322,6 +1323,10 @@ def _init_worker(
     context_lines: int,
 ) -> None:
     global _WORKER_COMPILED, _WORKER_CONTEXT
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (AttributeError, ValueError, OSError):
+        pass
     _WORKER_COMPILED = compile_search(
         pattern_types,
         text_pattern=text_pattern,
@@ -1329,6 +1334,58 @@ def _init_worker(
         whole_word=whole_word,
     )
     _WORKER_CONTEXT = context_lines
+
+
+def _shutdown_pool_immediately(
+    pool: concurrent.futures.ProcessPoolExecutor,
+) -> None:
+    """Cancel queued work and terminate worker processes promptly on interrupt."""
+    procs_map = getattr(pool, "_processes", None)
+    procs = list(procs_map.values()) if isinstance(procs_map, dict) else []
+    mgr = getattr(pool, "_executor_manager_thread", None)
+    result_queue = getattr(pool, "_result_queue", None)
+    call_queue = getattr(pool, "_call_queue", None)
+
+    if hasattr(pool, "terminate_workers"):
+        try:
+            pool.terminate_workers()
+        except Exception:
+            pass
+    pool.shutdown(wait=False, cancel_futures=True)
+
+    for proc in procs:
+        try:
+            if proc.is_alive():
+                proc.terminate()
+        except OSError:
+            pass
+    for proc in procs:
+        try:
+            proc.join(timeout=0.5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(timeout=0.2)
+        except OSError:
+            pass
+
+    # Close the parent's copy of result_queue._writer so the manager thread
+    # blocked in result_reader.recv() on a partial write receives EOF instead
+    # of deadlocking during interpreter shutdown (_python_exit).
+    if result_queue is not None:
+        writer = getattr(result_queue, "_writer", None)
+        if writer is not None:
+            try:
+                writer.close()
+            except OSError:
+                pass
+    if call_queue is not None:
+        try:
+            call_queue.cancel_join_thread()
+            call_queue.close()
+        except OSError:
+            pass
+    if mgr is not None and mgr.is_alive():
+        mgr.join(timeout=1.0)
 
 
 def _worker_search_batch(
@@ -1402,6 +1459,7 @@ def iter_search_files(
     ] = deque()
     max_in_flight = workers * 4
     pool: Optional[concurrent.futures.ProcessPoolExecutor] = None
+    interrupted = False
 
     try:
         for kind, item_path, meta in _iter_discovered_entries(path):
@@ -1451,9 +1509,15 @@ def iter_search_files(
 
         while in_flight:
             yield from _yield_batch_results(in_flight.popleft().result())
+    except BaseException:
+        interrupted = True
+        raise
     finally:
         if pool is not None:
-            pool.shutdown(wait=True)
+            if interrupted:
+                _shutdown_pool_immediately(pool)
+            else:
+                pool.shutdown(wait=True)
 
 
 def search_files(

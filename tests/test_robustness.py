@@ -1,7 +1,10 @@
 import os
 import random
+import signal
 import stat
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -560,22 +563,97 @@ def test_parallel_workers_matches_single_worker(tmp_path: Path):
     assert bad_j.exit_code == 2
 
 
-def test_cli_no_matches_and_broken_pipe(tmp_path: Path, monkeypatch):
+def test_cli_no_matches(tmp_path: Path):
     empty = tmp_path / "plain.txt"
     empty.write_text("nothing here\n", encoding="utf-8")
     res = CliRunner().invoke(main, ["--no-color", "-p", "email", str(empty)])
     assert res.exit_code == 1
     assert "No matches found." in res.output
 
-    hit = tmp_path / "hit.txt"
-    hit.write_text("user@example.com\n", encoding="utf-8")
 
-    def raise_broken_pipe(*args, **kwargs):
-        raise BrokenPipeError()
+def _subprocess_env() -> dict:
+    env = os.environ.copy()
+    src_dir = Path(__file__).resolve().parents[1] / "src"
+    if src_dir.is_dir():
+        prev = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{prev}" if prev else str(src_dir)
+    return env
 
-    monkeypatch.setattr("click.echo", raise_broken_pipe)
-    pipe_res = CliRunner().invoke(main, ["--no-color", "-p", "email", str(hit)])
-    assert pipe_res.exit_code == 0
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pipe / SIGPIPE semantics")
+def test_cli_broken_pipe_exits_quietly(tmp_path: Path):
+    # Create multiple files with enough output to exceed the pipe buffer
+    files = []
+    block = "".join(f"line {i} user{i}@example.com\n" for i in range(400))
+    for idx in range(5):
+        p = tmp_path / f"f{idx}.txt"
+        p.write_text(block, encoding="utf-8")
+        files.append(str(p))
+
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "pattern_seek.cli", "--no-color", "-p", "email", *files],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_subprocess_env(),
+    )
+    assert proc.stdout is not None
+    # Read a single line then close the reader end to trigger BrokenPipeError
+    first_line = proc.stdout.readline()
+    assert first_line
+    proc.stdout.close()
+    err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+    rc = proc.wait(timeout=15)
+    assert rc == 0
+    assert "Broken pipe" not in err
+    assert "Error processing" not in err
+    assert err == ""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT process group test")
+def test_cli_sigint_with_workers_exits_promptly(tmp_path: Path):
+    # Enough files (> _BATCH_SIZE) with dense content so workers stay busy
+    payload = "".join(
+        f"line {i} user{i}@example.com 10.0.{i % 255}.1 2026-12-14\n"
+        for i in range(1500)
+    )
+    for idx in range(260):
+        (tmp_path / f"log_{idx:03d}.txt").write_text(payload, encoding="utf-8")
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "pattern_seek.cli",
+            "--no-color",
+            "-p",
+            "all",
+            "-C",
+            "2",
+            "-j",
+            "2",
+            str(tmp_path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+        env=_subprocess_env(),
+    )
+    assert proc.stdout is not None
+    # Wait until the first batch emits output so the worker pool is definitely active
+    first_chunk = proc.stdout.readline()
+    assert first_chunk
+    t0 = time.monotonic()
+    os.killpg(proc.pid, signal.SIGINT)
+    try:
+        _, err_bytes = proc.communicate(timeout=10)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.communicate()
+        pytest.fail("pattern-seek -j 2 did not exit promptly after SIGINT")
+    elapsed = time.monotonic() - t0
+    assert proc.returncode == 130
+    assert elapsed < 3.0, f"Took {elapsed:.2f}s to exit after SIGINT"
+    assert err_bytes == b""
 
 
 def test_validation_errors():

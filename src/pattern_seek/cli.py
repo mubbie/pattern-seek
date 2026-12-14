@@ -1,3 +1,5 @@
+import io
+import os
 import sys
 from typing import Optional, Tuple
 
@@ -109,16 +111,26 @@ def main(
                     elif file_entry.get("matches"):
                         has_matches = True
                         click.echo(format_file_entry(file_entry, colored=colored))
+            except BrokenPipeError:
+                raise
             except (OSError, ValueError) as exc:
                 failed = True
                 click.echo(f"Error processing {path}: {exc}", err=True)
+
+        if not has_matches and not failed:
+            click.echo("No matches found.")
+        sys.stdout.flush()
     except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (OSError, ValueError, io.UnsupportedOperation):
+            pass
+        finally:
+            os.close(devnull)
         sys.exit(0)
     except KeyboardInterrupt:
         sys.exit(130)
-
-    if not has_matches and not failed:
-        click.echo("No matches found.")
 
     if not has_matches:
         sys.exit(1)
