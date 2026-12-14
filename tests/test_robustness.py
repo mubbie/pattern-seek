@@ -1,0 +1,418 @@
+import os
+import random
+import stat
+import sys
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+
+from pattern_seek import core
+from pattern_seek.cli import main
+from pattern_seek.core import iter_search_files, search_file, search_files
+from pattern_seek.patterns import find_pattern_matches
+
+
+def test_empty_and_whitespace_files(tmp_path: Path):
+    empty = tmp_path / "empty.txt"
+    empty.write_bytes(b"")
+    assert search_file(empty, "email") == []
+    assert (
+        search_file(empty, ["email", "guid", "date", "url", "ip"], context_lines=2)
+        == []
+    )
+
+    ws = tmp_path / "ws.txt"
+    ws.write_text("\n\n   \n", encoding="utf-8")
+    assert search_file(ws, "email", context_lines=1) == []
+
+
+def test_no_trailing_newline_and_context(tmp_path: Path):
+    single = tmp_path / "single.txt"
+    single.write_bytes(b"contact user@example.com")
+    matches = search_file(single, "email", context_lines=1)
+    assert len(matches) == 1
+    assert matches[0]["line"] == 1
+    assert matches[0]["match"] == "user@example.com"
+    assert matches[0]["context_before"] == []
+    assert matches[0]["context_after"] == []
+
+    multi = tmp_path / "multi.txt"
+    multi.write_bytes(b"line one\ncontact user@example.com")
+    matches = search_file(multi, "email", context_lines=1)
+    assert len(matches) == 1
+    assert matches[0]["line"] == 2
+    assert matches[0]["context_before"] == ["line one"]
+    assert matches[0]["context_after"] == []
+
+
+def test_crlf_and_mac_cr_line_endings(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(core, "_CHUNK_BYTES", 64)
+    crlf = tmp_path / "windows.txt"
+    crlf.write_bytes(
+        (("a" * 60) + "\r\nContact user@example.com\r\n" + ("b" * 70) + "\r\n").encode(
+            "utf-8"
+        )
+    )
+    matches = search_file(crlf, "email", context_lines=1)
+    assert len(matches) == 1
+    assert matches[0]["line"] == 2
+    assert matches[0]["context_line"] == "Contact user@example.com"
+    assert matches[0]["context_before"] == ["a" * 60]
+    assert matches[0]["context_after"] == ["b" * 70]
+
+    cr = tmp_path / "classic_mac.txt"
+    cr.write_bytes(b"first line\ruser@example.com\rthird line")
+    matches = search_file(cr, "email", context_lines=1)
+    assert len(matches) == 1
+    assert matches[0]["line"] == 2
+    assert matches[0]["context_before"] == ["first line"]
+    assert matches[0]["context_after"] == ["third line"]
+
+
+@pytest.mark.parametrize(
+    "name,payload",
+    [
+        ("utf8_bom.txt", "user@example.com\n".encode("utf-8-sig")),
+        ("utf16_le_bom.txt", "Hello user@example.com\nSecond\n".encode("utf-16")),
+        (
+            "utf16_be_bom.txt",
+            b"\xfe\xff" + "Hello user@example.com\nSecond\n".encode("utf-16-be"),
+        ),
+        ("utf16_le_nobom.txt", "Hello user@example.com\nSecond\n".encode("utf-16-le")),
+        ("utf16_be_nobom.txt", "Hello user@example.com\nSecond\n".encode("utf-16-be")),
+        ("utf32_le_bom.txt", "Hello user@example.com\n".encode("utf-32")),
+        (
+            "utf32_be_bom.txt",
+            b"\x00\x00\xfe\xff" + "Hello user@example.com\n".encode("utf-32-be"),
+        ),
+        (
+            "latin1.txt",
+            "Contact caf\xe9 r\xe9sum\xe9 user@example.com\n".encode("latin-1"),
+        ),
+        (
+            "invalid_utf8.txt",
+            b"Header \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e \xff\xfe user@example.com\n",
+        ),
+    ],
+)
+def test_varied_and_corrupt_encodings(tmp_path: Path, name: str, payload: bytes):
+    path = tmp_path / name
+    path.write_bytes(payload)
+    matches = search_file(path, "email", context_lines=1)
+    assert len(matches) == 1
+    assert matches[0]["match"] == "user@example.com"
+    assert matches[0]["line"] == 1
+    assert "\ufeff" not in matches[0]["context_line"]
+
+
+def test_utf8_multibyte_split_at_sample_boundary(tmp_path: Path):
+    for pad in range(core._SAMPLE_BYTES - 3, core._SAMPLE_BYTES + 2):
+        path = tmp_path / f"split_{pad}.txt"
+        path.write_bytes((b"a" * pad) + "日本語\nuser@example.com\n".encode("utf-8"))
+        matches = search_file(path, "email")
+        assert len(matches) == 1
+        assert matches[0]["line"] == 2
+        assert matches[0]["match"] == "user@example.com"
+
+
+def test_binary_files_are_skipped(tmp_path: Path):
+    png = tmp_path / "image.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR user@example.com \x00\xff")
+    assert search_file(png, "email") == []
+
+    # PDF-like file: >8 KiB ASCII text header followed by binary NUL stream
+    pdf_like = tmp_path / "doc.pdf"
+    pdf_like.write_bytes(
+        b"%PDF-1.7\n"
+        + (b"header line without nuls\n" * 500)
+        + b"\x00\x01\x02user@example.com\x00"
+    )
+    assert search_file(pdf_like, "email") == []
+
+    # High-control-byte non-UTF-8 binary without NUL bytes
+    ctrl_bin = tmp_path / "ctrl.bin"
+    ctrl_bin.write_bytes(
+        (b"\x01\x02\x03\x04\x05\x06\x07\x08\xff" * 200) + b"user@example.com"
+    )
+    assert search_file(ctrl_bin, "email") == []
+
+
+def test_very_long_lines_windowing_utf8_and_utf16(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(core, "_CHUNK_BYTES", 128)
+    monkeypatch.setattr(core, "_MAX_LINE_BYTES", 1024)
+    monkeypatch.setattr(core, "_LINE_OVERLAP_BYTES", 384)
+
+    for enc in ("utf-8", "utf-16"):
+        for offset in (10, 620, 820, 1010, 1025, 1400):
+            long_line = ("x" * offset) + " bob@example.com " + ("y" * (1600 - offset))
+            content = f"header\n{long_line}\nfooter\n"
+            path = tmp_path / f"mega_{enc}_{offset}.txt"
+            path.write_bytes(content.encode(enc))
+            got = search_file(path, "email", context_lines=0)
+            exp = find_pattern_matches(content, "email")
+            assert got == exp, f"Mismatch for {enc} at offset {offset}"
+
+    # 4-byte emoji mega-line straddling the cut boundary
+    emoji_line = ("🚀" * 220) + " bob@example.com " + ("🚀" * 220)
+    content = f"head\n{emoji_line}\ntail\n"
+    emoji_path = tmp_path / "emoji_mega.txt"
+    emoji_path.write_bytes(content.encode("utf-8"))
+    assert search_file(emoji_path, "email") == find_pattern_matches(content, "email")
+
+
+def test_streaming_matches_reference_in_memory_parity(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(core, "_CHUNK_BYTES", 128)
+    tokens = [
+        "plain words",
+        "alice@example.com",
+        "550e8400-e29b-41d4-a716-446655440000",
+        "2026-12-14",
+        "https://example.com/a?x=1",
+        "192.168.1.1",
+        "fe80::1%eth0",
+        "café Python c++",
+    ]
+    rng = random.Random(12345)
+    for idx in range(40):
+        eol = "\r\n" if idx % 2 else "\n"
+        lines = [
+            " ".join(rng.choices(tokens, k=rng.randint(0, 5)))
+            for _ in range(rng.randint(1, 25))
+        ]
+        content = eol.join(lines) + (eol if idx % 3 else "")
+        enc = ["utf-8", "utf-8-sig", "utf-16"][idx % 3]
+        path = tmp_path / f"parity_{idx}.txt"
+        path.write_bytes(content.encode(enc))
+
+        pt = [
+            "email",
+            "ip",
+            ["email", "guid", "date", "url", "ip"],
+            "text",
+            ["email", "text"],
+        ][idx % 5]
+        ctx = idx % 3
+        tp = "café" if idx % 2 else "python"
+        cs = bool(idx % 4 == 0)
+        ww = bool(idx % 3 == 0)
+        got = search_file(
+            path,
+            pt,
+            context_lines=ctx,
+            text_pattern=tp,
+            case_sensitive=cs,
+            whole_word=ww,
+        )
+        exp = find_pattern_matches(
+            content, pt, text_pattern=tp, case_sensitive=cs, whole_word=ww
+        )
+        if ctx > 0:
+            ref_lines = content.splitlines()
+            for m in exp:
+                li = m["line"] - 1
+                m["context_line"] = ref_lines[li]
+                m["context_before"] = ref_lines[max(0, li - ctx) : li]
+                m["context_after"] = ref_lines[
+                    li + 1 : min(len(ref_lines), li + ctx + 1)
+                ]
+        assert got == exp
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX FIFO / device test")
+def test_fifo_and_device_do_not_hang(tmp_path: Path):
+    fifo = tmp_path / "pipe.fifo"
+    os.mkfifo(fifo)
+    regular = tmp_path / "ok.txt"
+    regular.write_text("user@example.com\n", encoding="utf-8")
+
+    # Directory walk skips FIFOs without hanging and finds regular files
+    results = search_files(tmp_path, "email")
+    assert len(results) == 1
+    assert results[0]["file"] == str(regular)
+    assert len(results[0]["matches"]) == 1
+
+    # Direct search_file on FIFO raises ValueError immediately without hanging
+    with pytest.raises(ValueError, match="Not a regular file"):
+        search_file(fifo, "email")
+
+    # Direct CLI invocation on FIFO reports error and exits 1 without hanging
+    cli_res = CliRunner().invoke(main, ["--no-color", str(fifo)])
+    assert cli_res.exit_code == 1
+    assert "Not a regular file" in cli_res.output
+
+    # Character device (/dev/null) is rejected immediately
+    if os.path.exists("/dev/null"):
+        with pytest.raises(ValueError, match="Not a regular file"):
+            search_file("/dev/null", "email")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink semantics")
+def test_symlink_loops_and_broken_symlinks(tmp_path: Path):
+    sub_a = tmp_path / "a"
+    sub_b = tmp_path / "b"
+    sub_a.mkdir()
+    sub_b.mkdir()
+    real = sub_a / "real.txt"
+    real.write_text("user@example.com\n", encoding="utf-8")
+
+    # Ancestor loop, mutual loop, self loop, broken link, file link, FIFO link
+    os.symlink(tmp_path, sub_a / "loop_root")
+    os.symlink(sub_b, sub_a / "to_b")
+    os.symlink(sub_a, sub_b / "to_a")
+    self_link = sub_a / "self_loop"
+    os.symlink(self_link, self_link)
+    broken = sub_a / "broken.txt"
+    os.symlink(tmp_path / "does_not_exist.txt", broken)
+    file_link = sub_b / "alias.txt"
+    os.symlink(real, file_link)
+    fifo = tmp_path / "pipe.fifo"
+    os.mkfifo(fifo)
+    os.symlink(fifo, sub_b / "link_to_fifo")
+
+    results = search_files(tmp_path, "email")
+    found_files = {r["file"] for r in results}
+    assert str(real) in found_files
+    assert str(file_link) in found_files
+    assert str(broken) not in found_files
+    assert str(self_link) not in found_files
+
+    # Direct CLI on broken symlink and self-loop reports error cleanly
+    broken_res = CliRunner().invoke(main, ["--no-color", str(broken)])
+    assert broken_res.exit_code == 1
+    assert "Broken symlink" in broken_res.output
+
+    loop_res = CliRunner().invoke(main, ["--no-color", str(self_link)])
+    assert loop_res.exit_code == 1
+    assert "Error processing" in loop_res.output
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+    reason="Requires non-root POSIX permissions",
+)
+def test_permission_denied_dirs_and_files(tmp_path: Path):
+    readable = tmp_path / "readable.txt"
+    readable.write_text("ok@example.com\n", encoding="utf-8")
+    locked_file = tmp_path / "locked.txt"
+    locked_file.write_text("secret@example.com\n", encoding="utf-8")
+    locked_dir = tmp_path / "locked_dir"
+    locked_dir.mkdir()
+    inside_locked = locked_dir / "hidden.txt"
+    inside_locked.write_text("hidden@example.com\n", encoding="utf-8")
+
+    os.chmod(locked_file, 0)
+    os.chmod(locked_dir, 0)
+    try:
+        results = search_files(tmp_path, "email")
+        by_file = {r["file"]: r for r in results}
+        assert len(by_file[str(readable)]["matches"]) == 1
+        assert "error" in by_file[str(locked_file)]
+        assert "error" in by_file[str(locked_dir)]
+
+        # Unreadable top-level directory reports error, not "No matches found."
+        res_dir = CliRunner().invoke(main, ["--no-color", str(locked_dir)])
+        assert res_dir.exit_code == 1
+        assert "Error:" in res_dir.output
+        assert "No matches found." not in res_dir.output
+
+        # File inside unreadable parent dir reports permission error, not Path not found
+        res_inside = CliRunner().invoke(main, ["--no-color", str(inside_locked)])
+        assert res_inside.exit_code == 1
+        assert "Path not found" not in res_inside.output
+        assert "Error processing" in res_inside.output
+    finally:
+        os.chmod(locked_dir, stat.S_IRWXU)
+        os.chmod(locked_file, stat.S_IRUSR | stat.S_IWUSR)
+
+
+def test_file_deleted_mid_walk(tmp_path: Path, monkeypatch):
+    vanishing = tmp_path / "a_vanish.txt"
+    vanishing.write_text("gone@example.com\n", encoding="utf-8")
+    staying = tmp_path / "b_stay.txt"
+    staying.write_text("stay@example.com\n", encoding="utf-8")
+
+    real_search = core._search_file_compiled
+
+    def flaky_search(file_path, compiled, context_lines=0):
+        if os.fspath(file_path) == str(vanishing) and vanishing.exists():
+            vanishing.unlink()
+        return real_search(file_path, compiled, context_lines=context_lines)
+
+    monkeypatch.setattr(core, "_search_file_compiled", flaky_search)
+    results = search_files(tmp_path, "email")
+    assert len(results) == 1
+    assert results[0]["file"] == str(staying)
+    assert results[0]["matches"][0]["match"] == "stay@example.com"
+
+
+def test_globs_match_directories_and_recursive_wildcards(tmp_path: Path):
+    nested = tmp_path / "sub" / "deep"
+    nested.mkdir(parents=True)
+    f1 = tmp_path / "top.txt"
+    f1.write_text("top@example.com\n", encoding="utf-8")
+    f2 = nested / "leaf.txt"
+    f2.write_text("leaf@example.com\n", encoding="utf-8")
+
+    # Wildcard '*' matches both files and directories (critical on Windows)
+    star_results = search_files(str(tmp_path / "*"), "email")
+    found = {r["file"] for r in star_results}
+    assert str(f1) in found
+    assert str(f2) in found
+
+    # Recursive '**' glob
+    rec_results = search_files(str(tmp_path / "**" / "*.txt"), "email")
+    rec_found = {r["file"] for r in rec_results}
+    assert rec_found == {str(f1), str(f2)}
+
+
+def test_parallel_workers_matches_single_worker(tmp_path: Path):
+    # Create > _BATCH_SIZE files so ProcessPoolExecutor actually spawns workers
+    for i in range(150):
+        p = tmp_path / f"file_{i:03d}.txt"
+        if i % 30 == 0:
+            p.write_text(f"Contact user{i}@example.com\n", encoding="utf-8")
+        else:
+            p.write_text(f"Ordinary log line {i}\n", encoding="utf-8")
+
+    seq = search_files(tmp_path, "email", context_lines=1, workers=1)
+    par = search_files(tmp_path, "email", context_lines=1, workers=2)
+    assert par == seq
+    assert sum(len(r["matches"]) for r in par) == 5
+
+    # CLI -j 2 and invalid -j 0
+    runner = CliRunner()
+    res = runner.invoke(main, ["--no-color", "-j", "2", "-p", "email", str(tmp_path)])
+    assert res.exit_code == 0
+    assert "user0@example.com" in res.output
+    assert "No matches found" not in res.output
+
+    bad_j = runner.invoke(main, ["-j", "0", str(tmp_path)])
+    assert bad_j.exit_code == 2
+
+
+def test_cli_no_matches_and_broken_pipe(tmp_path: Path, monkeypatch):
+    empty = tmp_path / "plain.txt"
+    empty.write_text("nothing here\n", encoding="utf-8")
+    res = CliRunner().invoke(main, ["--no-color", "-p", "email", str(empty)])
+    assert res.exit_code == 1
+    assert "No matches found." in res.output
+
+    hit = tmp_path / "hit.txt"
+    hit.write_text("user@example.com\n", encoding="utf-8")
+
+    def raise_broken_pipe(*args, **kwargs):
+        raise BrokenPipeError()
+
+    monkeypatch.setattr("click.echo", raise_broken_pipe)
+    pipe_res = CliRunner().invoke(main, ["--no-color", "-p", "email", str(hit)])
+    assert pipe_res.exit_code == 0
+
+
+def test_validation_errors():
+    with pytest.raises(ValueError, match="context_lines"):
+        search_file("dummy.txt", "email", context_lines=-1)
+    with pytest.raises(ValueError, match="context_lines"):
+        list(iter_search_files("dummy.txt", "email", context_lines=-1))
+    with pytest.raises(ValueError, match="workers"):
+        list(iter_search_files("dummy.txt", "email", workers=0))

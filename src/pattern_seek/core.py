@@ -1,125 +1,1001 @@
-import os
+import codecs
+import concurrent.futures
 import glob
-from typing import Dict, List, Union, Optional
+import os
+import re
+import stat
+from collections import deque
+from typing import (
+    Deque,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
-from pattern_seek.patterns import find_pattern_matches
+from pattern_seek.patterns import (
+    CompiledSearch,
+    _match_line,
+    compile_search,
+    find_candidate_line_spans,
+)
+
+# Streaming I/O tuning constants
+_SAMPLE_BYTES = 8192
+_CHUNK_BYTES = 65536
+_MAX_LINE_BYTES = 4 * 1024 * 1024
+_LINE_OVERLAP_BYTES = 4096
+_BATCH_SIZE = 128
+
+# Non-text C0 control bytes (excluding \t, \n, \v, \f, \r, ESC)
+_NON_TEXT_CTRL = bytes(
+    b for b in range(0x20) if b not in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1B)
+)
+_UTF8_MULTIBYTE_RE = re.compile(
+    rb"[\xc2-\xdf][\x80-\xbf]"
+    rb"|[\xe0-\xef][\x80-\xbf]{2}"
+    rb"|[\xf0-\xf4][\x80-\xbf]{3}"
+)
+
+# Worker process state (initialized once per worker process when workers > 1)
+_WORKER_COMPILED: Optional[CompiledSearch] = None
+_WORKER_CONTEXT: int = 0
+
+
+def _detect_encoding(sample: bytes, is_eof: bool) -> Optional[Tuple[str, int]]:
+    """
+    Inspect the initial bytes of a file to classify it as binary or detect encoding.
+
+    Returns (encoding, bom_length) for searchable text, or None for binary files.
+    """
+    if not sample:
+        return ("utf-8", 0)
+
+    # Check BOMs longest-first before NUL-byte binary detection so UTF-16/UTF-32
+    # text files are not misclassified as binary.
+    if sample.startswith(b"\xff\xfe\x00\x00"):
+        return _validate_wide_encoding(sample, "utf-32-le", 4, 4)
+    if sample.startswith(b"\x00\x00\xfe\xff"):
+        return _validate_wide_encoding(sample, "utf-32-be", 4, 4)
+    if sample.startswith(b"\xff\xfe"):
+        return _validate_wide_encoding(sample, "utf-16-le", 2, 2)
+    if sample.startswith(b"\xfe\xff"):
+        return _validate_wide_encoding(sample, "utf-16-be", 2, 2)
+    if sample.startswith(b"\xef\xbb\xbf"):
+        if b"\x00" in sample[3:]:
+            return None
+        return ("utf-8", 3)
+
+    # No BOM, but contains NUL bytes: check BOM-less UTF-16 heuristic before
+    # declaring binary.
+    if b"\x00" in sample:
+        if len(sample) >= 4 and b"\x00\x00" not in sample:
+            even_len = len(sample) & ~1
+            even = sample[:even_len]
+            pairs = even_len // 2
+            even_nuls = even[0::2].count(0)
+            odd_nuls = even[1::2].count(0)
+            if odd_nuls >= pairs * 0.8 and even_nuls == 0:
+                res = _validate_wide_encoding(even, "utf-16-le", 0, 2)
+                if res is not None:
+                    return res
+            if even_nuls >= pairs * 0.8 and odd_nuls == 0:
+                res = _validate_wide_encoding(even, "utf-16-be", 0, 2)
+                if res is not None:
+                    return res
+        return None
+
+    # No NUL bytes: reject files with excessive non-text C0 control bytes.
+    ctrl_count = len(sample) - len(sample.translate(None, _NON_TEXT_CTRL))
+    if sample.isascii():
+        if ctrl_count > len(sample) * 0.10:
+            return None
+        return ("utf-8", 0)
+
+    # Try strict UTF-8 decode (allowing an incomplete trailing char at sample boundary)
+    try:
+        codecs.getincrementaldecoder("utf-8")("strict").decode(sample, final=is_eof)
+        if ctrl_count > len(sample) * 0.10:
+            return None
+        return ("utf-8", 0)
+    except UnicodeDecodeError:
+        if ctrl_count > len(sample) * 0.05:
+            return None
+        # Distinguish mixed valid UTF-8 with stray corrupt bytes from pure latin-1
+        if _UTF8_MULTIBYTE_RE.search(sample):
+            return ("utf-8", 0)
+        return ("latin-1", 0)
+
+
+def _validate_wide_encoding(
+    sample: bytes,
+    encoding: str,
+    bom_len: int,
+    unit: int,
+) -> Optional[Tuple[str, int]]:
+    """Verify a UTF-16/UTF-32 sample decodes cleanly without embedded NULs."""
+    payload = sample[bom_len:]
+    if not payload:
+        return (encoding, bom_len)
+    usable = len(payload) - (len(payload) % unit)
+    if usable == 0:
+        return None
+    try:
+        decoded = codecs.getincrementaldecoder(encoding)("strict").decode(
+            payload[:usable], final=False
+        )
+    except UnicodeDecodeError:
+        return None
+    if "\x00" in decoded:
+        return None
+    return (encoding, bom_len)
+
+
+def _read_exact_or_eof(fd: int, size: int) -> Tuple[bytes, bool]:
+    """Read up to size bytes from fd; returns (data, reached_eof)."""
+    parts: List[bytes] = []
+    remaining = size
+    while remaining > 0:
+        chunk = os.read(fd, remaining)
+        if not chunk:
+            return (b"".join(parts), True)
+        parts.append(chunk)
+        remaining -= len(chunk)
+    return (b"".join(parts), False)
+
+
+def _strip_cr_bytes(raw: bytes) -> bytes:
+    if raw.endswith(b"\r"):
+        return raw[:-1]
+    return raw
+
+
+def _extract_context_before(
+    chunk: bytes,
+    line_start: int,
+    context_lines: int,
+    prev_lines: Deque[str],
+    encoding: str,
+) -> List[str]:
+    """Collect up to context_lines decoded lines immediately before line_start."""
+    collected: List[str] = []
+    pos = line_start
+    while len(collected) < context_lines and pos > 0:
+        # pos points right after a '\n' at pos - 1
+        end = pos - 1
+        start = chunk.rfind(b"\n", 0, end) + 1
+        collected.append(
+            _strip_cr_bytes(chunk[start:end]).decode(encoding, errors="replace")
+        )
+        pos = start
+    collected.reverse()
+    if len(collected) < context_lines and prev_lines:
+        need = context_lines - len(collected)
+        prefix = list(prev_lines)[-need:]
+        return prefix + collected
+    return collected
+
+
+def _extract_context_after(
+    chunk: bytes,
+    line_end: int,
+    context_lines: int,
+    encoding: str,
+) -> List[str]:
+    """Collect up to context_lines decoded lines immediately after line_end."""
+    collected: List[str] = []
+    chunk_len = len(chunk)
+    pos = line_end + 1
+    while len(collected) < context_lines and pos < chunk_len:
+        nl = chunk.find(b"\n", pos)
+        if nl == -1:
+            collected.append(
+                _strip_cr_bytes(chunk[pos:]).decode(encoding, errors="replace")
+            )
+            break
+        collected.append(
+            _strip_cr_bytes(chunk[pos:nl]).decode(encoding, errors="replace")
+        )
+        pos = nl + 1
+    return collected
+
+
+def _update_tail_lines(
+    chunk: bytes,
+    prev_lines: Deque[str],
+    context_lines: int,
+    encoding: str,
+) -> None:
+    """Update rolling deque with the last context_lines complete lines of chunk."""
+    if context_lines <= 0 or not chunk:
+        return
+    # Ignore trailing '\n' so we extract actual lines, not a bogus empty line
+    pos = len(chunk) - 1 if chunk.endswith(b"\n") else len(chunk)
+    tail: List[str] = []
+    while len(tail) < context_lines and pos >= 0:
+        start = chunk.rfind(b"\n", 0, pos) + 1
+        tail.append(
+            _strip_cr_bytes(chunk[start:pos]).decode(encoding, errors="replace")
+        )
+        if start == 0:
+            break
+        pos = start - 1
+    tail.reverse()
+    prev_lines.extend(tail)
+
+
+def _fulfill_pending_after_bytes(
+    chunk: bytes,
+    pending_after: List[Tuple[Dict, int]],
+    encoding: str,
+) -> List[Tuple[Dict, int]]:
+    """Fill pending context_after entries from lines at the start of chunk."""
+    if not pending_after or not chunk:
+        return pending_after
+    max_need = max(rem for _, rem in pending_after)
+    head_lines: List[str] = []
+    pos = 0
+    chunk_len = len(chunk)
+    while len(head_lines) < max_need and pos < chunk_len:
+        nl = chunk.find(b"\n", pos)
+        if nl == -1:
+            head_lines.append(
+                _strip_cr_bytes(chunk[pos:]).decode(encoding, errors="replace")
+            )
+            break
+        head_lines.append(
+            _strip_cr_bytes(chunk[pos:nl]).decode(encoding, errors="replace")
+        )
+        pos = nl + 1
+
+    still_pending: List[Tuple[Dict, int]] = []
+    for match, rem in pending_after:
+        take = head_lines[:rem]
+        match["context_after"].extend(take)
+        new_rem = rem - len(take)
+        if new_rem > 0:
+            still_pending.append((match, new_rem))
+    return still_pending
+
+
+def _utf8_safe_cut(buf: bytes, cut: int) -> int:
+    """Adjust cut index backwards (at most 3 bytes) to avoid splitting UTF-8 chars."""
+    pos = cut
+    min_pos = max(0, cut - 3)
+    while pos > min_pos and (buf[pos] & 0xC0) == 0x80:
+        pos -= 1
+    return pos
+
+
+def _search_fd_bytes(
+    fd: int,
+    first_chunk: bytes,
+    first_eof: bool,
+    encoding: str,
+    compiled: CompiledSearch,
+    context_lines: int,
+) -> List[Dict]:
+    """Stream-search an ASCII-superset (UTF-8 / latin-1) file descriptor."""
+    buf = first_chunk
+    eof = first_eof
+    line_num = 1
+    matches: List[Dict] = []
+    prev_lines: Deque[str] = (
+        deque(maxlen=context_lines) if context_lines > 0 else deque()
+    )
+    pending_after: List[Tuple[Dict, int]] = []
+
+    in_long_line = False
+    long_line_col_offset = 0
+    long_line_max_end: Dict[str, int] = {}
+
+    while buf or not eof:
+        while len(buf) < _CHUNK_BYTES and not eof:
+            more = os.read(fd, _CHUNK_BYTES)
+            if not more:
+                eof = True
+                break
+            if b"\x00" in more:
+                return []
+            buf = more if not buf else (buf + more)
+
+        if not buf:
+            break
+
+        # Split buf into a line-aligned chunk (or bounded overlapping window for
+        # gigantic single lines without newlines).
+        is_window = False
+        split_at = len(buf)
+        if eof:
+            chunk = buf
+            remainder = b""
+        else:
+            last_nl = buf.rfind(b"\n")
+            while last_nl == -1 and len(buf) < _MAX_LINE_BYTES and not eof:
+                more = os.read(fd, _CHUNK_BYTES)
+                if not more:
+                    eof = True
+                    break
+                if b"\x00" in more:
+                    return []
+                prev_len = len(buf)
+                buf += more
+                nl_in_more = more.rfind(b"\n")
+                if nl_in_more != -1:
+                    last_nl = prev_len + nl_in_more
+                    break
+
+            if last_nl != -1:
+                chunk = buf[: last_nl + 1]
+                remainder = buf[last_nl + 1 :]
+            elif eof:
+                chunk = buf
+                remainder = b""
+            else:
+                # Line exceeds _MAX_LINE_BYTES: process bounded overlapping window
+                cut = len(buf) - _LINE_OVERLAP_BYTES
+                if encoding == "utf-8":
+                    cut = _utf8_safe_cut(buf, cut)
+                # Avoid splitting a \r\n sequence right at the window cut
+                if cut > 0 and buf[cut - 1] == 13:
+                    cut -= 1
+                chunk = buf
+                remainder = buf[cut:]
+                split_at = cut
+                is_window = True
+
+        # Handle classic Mac CR-only files (no \n anywhere in chunk)
+        if not is_window and b"\n" not in chunk and b"\r" in chunk:
+            if not eof and chunk.endswith(b"\r"):
+                remainder = b"\r" + remainder
+                chunk = chunk[:-1]
+            chunk = chunk.replace(b"\r", b"\n")
+
+        if pending_after and not in_long_line:
+            pending_after = _fulfill_pending_after_bytes(chunk, pending_after, encoding)
+
+        spans = find_candidate_line_spans(chunk, compiled, encoding)
+
+        def _filter_window_matches(
+            raw_matches: List[Dict], line_char_len: int
+        ) -> List[Dict]:
+            if not is_window and not in_long_line:
+                return raw_matches
+            safe_margin = min(256, max(16, _LINE_OVERLAP_BYTES // 8))
+            safe_end = (
+                long_line_col_offset + line_char_len - safe_margin
+                if is_window
+                else None
+            )
+            filtered: List[Dict] = []
+            for m in raw_matches:
+                pt = m["type"]
+                if safe_end is not None and m["end"] > safe_end:
+                    continue
+                prev_end = long_line_max_end.get(pt, -1)
+                if m["start"] < prev_end:
+                    continue
+                if m["end"] > prev_end:
+                    long_line_max_end[pt] = m["end"]
+                filtered.append(m)
+            return filtered
+
+        if spans is None:
+            # Fallback: decode all lines (e.g. non-ASCII case-insensitive text)
+            text = chunk.decode(encoding, errors="replace")
+            raw_lines = text.split("\n")
+            if chunk.endswith(b"\n"):
+                raw_lines.pop()
+            for idx, raw_line in enumerate(raw_lines):
+                line_str = raw_line[:-1] if raw_line.endswith("\r") else raw_line
+                cur_line = line_num + idx
+                col_off = long_line_col_offset if (in_long_line and idx == 0) else 0
+                line_matches = _match_line(
+                    line_str, compiled, cur_line, col_offset=col_off
+                )
+                if idx == 0 and line_matches:
+                    line_matches = _filter_window_matches(line_matches, len(line_str))
+                if line_matches and context_lines > 0:
+                    before_start = max(0, idx - context_lines)
+                    before_local = [
+                        (ln[:-1] if ln.endswith("\r") else ln)
+                        for ln in raw_lines[before_start:idx]
+                    ]
+                    if len(before_local) < context_lines and prev_lines:
+                        need = context_lines - len(before_local)
+                        before_local = list(prev_lines)[-need:] + before_local
+                    after_local = [
+                        (ln[:-1] if ln.endswith("\r") else ln)
+                        for ln in raw_lines[idx + 1 : idx + 1 + context_lines]
+                    ]
+                    rem_after = context_lines - len(after_local)
+                    for m in line_matches:
+                        m["context_line"] = line_str
+                        m["context_before"] = list(before_local)
+                        m["context_after"] = list(after_local)
+                        if rem_after > 0 and not is_window:
+                            pending_after.append((m, rem_after))
+                matches.extend(line_matches)
+            if not is_window:
+                if context_lines > 0:
+                    prev_lines.extend(
+                        (ln[:-1] if ln.endswith("\r") else ln)
+                        for ln in raw_lines[-context_lines:]
+                    )
+                line_num += len(raw_lines)
+                in_long_line = False
+                long_line_col_offset = 0
+                long_line_max_end.clear()
+            else:
+                in_long_line = True
+                long_line_col_offset += len(
+                    chunk[:split_at].decode(encoding, errors="replace")
+                )
+        else:
+            # Fast path: only decode and run regexes on candidate lines
+            if spans:
+                cur_offset = 0
+                cur_line = line_num
+                for lstart, lend in spans:
+                    cur_line += chunk.count(b"\n", cur_offset, lstart)
+                    cur_offset = lstart
+                    raw_end = (
+                        lend - 1 if (lend > lstart and chunk[lend - 1] == 13) else lend
+                    )
+                    line_str = chunk[lstart:raw_end].decode(encoding, errors="replace")
+                    col_off = (
+                        long_line_col_offset if (in_long_line and lstart == 0) else 0
+                    )
+                    line_matches = _match_line(
+                        line_str, compiled, cur_line, col_offset=col_off
+                    )
+                    if lstart == 0 and line_matches:
+                        line_matches = _filter_window_matches(
+                            line_matches, len(line_str)
+                        )
+                    if line_matches and context_lines > 0:
+                        ctx_before = (
+                            list(prev_lines)
+                            if (in_long_line and lstart == 0)
+                            else _extract_context_before(
+                                chunk, lstart, context_lines, prev_lines, encoding
+                            )
+                        )
+                        ctx_after = (
+                            []
+                            if is_window
+                            else _extract_context_after(
+                                chunk, lend, context_lines, encoding
+                            )
+                        )
+                        rem_after = context_lines - len(ctx_after)
+                        for m in line_matches:
+                            m["context_line"] = line_str
+                            m["context_before"] = list(ctx_before)
+                            m["context_after"] = list(ctx_after)
+                            if rem_after > 0 and not is_window:
+                                pending_after.append((m, rem_after))
+                    matches.extend(line_matches)
+
+                if not is_window:
+                    if context_lines > 0:
+                        _update_tail_lines(chunk, prev_lines, context_lines, encoding)
+                    line_num = cur_line + chunk.count(b"\n", cur_offset)
+                    in_long_line = False
+                    long_line_col_offset = 0
+                    long_line_max_end.clear()
+                else:
+                    in_long_line = True
+                    long_line_col_offset += len(
+                        chunk[:split_at].decode(encoding, errors="replace")
+                    )
+            else:
+                # Zero candidate hits in this entire chunk
+                if not is_window:
+                    if context_lines > 0:
+                        _update_tail_lines(chunk, prev_lines, context_lines, encoding)
+                    line_num += chunk.count(b"\n")
+                    in_long_line = False
+                    long_line_col_offset = 0
+                    long_line_max_end.clear()
+                else:
+                    in_long_line = True
+                    long_line_col_offset += len(
+                        chunk[:split_at].decode(encoding, errors="replace")
+                    )
+
+        buf = remainder
+
+    return matches
+
+
+def _search_fd_text(
+    fd: int,
+    first_chunk: bytes,
+    first_eof: bool,
+    encoding: str,
+    compiled: CompiledSearch,
+    context_lines: int,
+) -> List[Dict]:
+    """Stream-search a wide-encoded (UTF-16 / UTF-32) file descriptor."""
+    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+    matches: List[Dict] = []
+    prev_lines: Deque[str] = (
+        deque(maxlen=context_lines) if context_lines > 0 else deque()
+    )
+    pending_after: List[Tuple[Dict, int]] = []
+
+    raw: Optional[bytes] = first_chunk
+    eof = first_eof
+    carry = ""
+    line_num = 1
+    in_long_line = False
+    long_line_col_offset = 0
+    long_line_max_end: Dict[str, int] = {}
+    max_chars = _MAX_LINE_BYTES // 2
+    overlap_chars = _LINE_OVERLAP_BYTES // 2
+
+    while True:
+        if raw is None:
+            if eof:
+                break
+            chunk_bytes = os.read(fd, _CHUNK_BYTES)
+            if not chunk_bytes:
+                eof = True
+                decoded = decoder.decode(b"", final=True)
+            else:
+                decoded = decoder.decode(chunk_bytes, final=False)
+        else:
+            decoded = decoder.decode(raw, final=eof)
+            raw = None
+
+        text = carry + decoded
+        if not text:
+            if eof:
+                break
+            continue
+
+        # Normalize \r\n and standalone \r
+        if "\r" in text:
+            if not eof and text.endswith("\r"):
+                carry = "\r"
+                text = text[:-1]
+            else:
+                carry = ""
+            text = text.replace("\r\n", "\n").replace("\r", "\n")
+        else:
+            carry = ""
+
+        is_window = False
+        if eof:
+            lines = text.split("\n")
+            if text.endswith("\n"):
+                lines.pop()
+            next_carry = ""
+        else:
+            last_nl = text.rfind("\n")
+            if last_nl != -1:
+                lines = text[:last_nl].split("\n")
+                next_carry = text[last_nl + 1 :] + carry
+            elif len(text) >= max_chars:
+                cut = len(text) - overlap_chars
+                lines = [text]
+                next_carry = text[cut:] + carry
+                is_window = True
+            else:
+                carry = text + carry
+                continue
+
+        carry = next_carry
+
+        for idx, line_str in enumerate(lines):
+            if pending_after and not (in_long_line and idx == 0):
+                still_pending: List[Tuple[Dict, int]] = []
+                for m, rem in pending_after:
+                    m["context_after"].append(line_str)
+                    if rem > 1:
+                        still_pending.append((m, rem - 1))
+                pending_after = still_pending
+
+            col_off = long_line_col_offset if (in_long_line and idx == 0) else 0
+            line_matches = _match_line(line_str, compiled, line_num, col_offset=col_off)
+            if (is_window or in_long_line) and idx == 0 and line_matches:
+                safe_margin = min(256, max(16, overlap_chars // 4))
+                safe_end = (
+                    long_line_col_offset + len(line_str) - safe_margin
+                    if is_window
+                    else None
+                )
+                filtered: List[Dict] = []
+                for m in line_matches:
+                    pt = m["type"]
+                    if safe_end is not None and m["end"] > safe_end:
+                        continue
+                    prev_end = long_line_max_end.get(pt, -1)
+                    if m["start"] < prev_end:
+                        continue
+                    if m["end"] > prev_end:
+                        long_line_max_end[pt] = m["end"]
+                    filtered.append(m)
+                line_matches = filtered
+
+            if line_matches and context_lines > 0:
+                ctx_before = list(prev_lines)
+                for m in line_matches:
+                    m["context_line"] = line_str
+                    m["context_before"] = list(ctx_before)
+                    m["context_after"] = []
+                    if not is_window:
+                        pending_after.append((m, context_lines))
+            matches.extend(line_matches)
+
+            if not is_window:
+                if context_lines > 0:
+                    prev_lines.append(line_str)
+                line_num += 1
+                in_long_line = False
+                long_line_col_offset = 0
+                long_line_max_end.clear()
+            else:
+                in_long_line = True
+                long_line_col_offset += len(text) - overlap_chars
+
+        if eof and not carry:
+            break
+
+    return matches
+
+
+def _search_file_compiled(
+    file_path: Union[str, os.PathLike],
+    compiled: CompiledSearch,
+    context_lines: int = 0,
+) -> List[Dict]:
+    """Open and stream-search a single regular file safely without hanging on FIFOs."""
+    path_str = os.fspath(file_path)
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    fd = os.open(path_str, open_flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(f"Is a directory: {path_str}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Not a regular file: {path_str}")
+        if hasattr(os, "set_blocking"):
+            try:
+                os.set_blocking(fd, True)
+            except OSError:
+                pass
+
+        # Read first chunk (up to 64 KiB so small files finish in a single read)
+        sample_chunk, eof = _read_exact_or_eof(fd, _CHUNK_BYTES)
+        if not sample_chunk:
+            return []
+
+        detected = _detect_encoding(
+            sample_chunk[:_SAMPLE_BYTES],
+            is_eof=(eof and len(sample_chunk) <= _SAMPLE_BYTES),
+        )
+        if detected is None:
+            return []
+
+        encoding, bom_len = detected
+        first_payload = sample_chunk[bom_len:]
+
+        if encoding in ("utf-8", "latin-1"):
+            # Check remaining bytes of first_chunk beyond _SAMPLE_BYTES for NULs
+            if (
+                len(sample_chunk) > _SAMPLE_BYTES
+                and b"\x00" in sample_chunk[_SAMPLE_BYTES:]
+            ):
+                return []
+            return _search_fd_bytes(
+                fd, first_payload, eof, encoding, compiled, context_lines
+            )
+        return _search_fd_text(
+            fd, first_payload, eof, encoding, compiled, context_lines
+        )
+    finally:
+        os.close(fd)
+
 
 def search_file(
-    file_path: str,
+    file_path: Union[str, os.PathLike],
     pattern_type: Union[str, List[str]],
     context_lines: int = 0,
     text_pattern: Optional[str] = None,
     case_sensitive: bool = False,
-    whole_word: bool = False
+    whole_word: bool = False,
 ) -> List[Dict]:
     """
     Search a file for patterns of the specified type(s).
-    
-    Args:
-        file_path: Path to the file to search
-        pattern_type: Type(s) of patterns to search for
-        context_lines: Number of lines to include before and after each match
-        text_pattern: Optional text to search for (for regular text search)
-        case_sensitive: Whether text search should be case-sensitive
-        whole_word: Whether to match whole words only for text search
-        
-    Returns:
-        A list of dictionaries containing information about each match
+
+    Streams large files in bounded memory, skips binary files, handles UTF-8,
+    UTF-16, UTF-32, latin-1, and invalid UTF-8 without crashing, and refuses
+    to block on FIFOs or device files.
     """
-    
-    # python encodings: https://docs.python.org/3.8/library/codecs.html#standard-encodings
-    # utf-8 is the most lenient/common encoding and should read the file
-    # if it fails, allow the error to propagate
-    with open(file_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-    
-    # Find pattern matches
-    matches = find_pattern_matches(
-        content, 
+    if context_lines < 0:
+        raise ValueError("context_lines must be >= 0")
+    compiled = compile_search(
         pattern_type,
         text_pattern=text_pattern,
         case_sensitive=case_sensitive,
-        whole_word=whole_word
+        whole_word=whole_word,
     )
-    
-    # Add context if requested
-    if context_lines > 0:
-        lines = content.splitlines()
-        for match in matches:
-            line_idx = match["line"] - 1  # Convert to zero-based index
-            
-            # Store the original line that contains the match
-            match["context_line"] = lines[line_idx]
-            
-            # Get context before the match
-            start_idx = max(0, line_idx - context_lines)
-            match["context_before"] = lines[start_idx:line_idx]
-            
-            # Get context after the match
-            end_idx = min(len(lines), line_idx + context_lines + 1)
-            match["context_after"] = lines[line_idx + 1:end_idx]
-    
-    return matches
+    return _search_file_compiled(file_path, compiled, context_lines=context_lines)
+
+
+def _walk_directory(root_dir: str) -> Iterator[Tuple[str, str, Union[bool, str]]]:
+    """
+    Iteratively walk a directory using os.scandir without following dir symlinks.
+
+    Yields ("file", path, True) for discovered regular files (or symlinks to
+    regular files) and ("error", dir_path, message) for unreadable directories.
+    """
+    # Stack holds directories to visit in deterministic DFS order
+    stack: List[str] = [root_dir]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                entries = list(it)
+        except FileNotFoundError:
+            # Directory vanished mid-walk
+            continue
+        except OSError as exc:
+            yield ("error", current, str(exc))
+            continue
+
+        entries.sort(key=lambda e: e.name)
+        subdirs: List[str] = []
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    # Do not follow directory symlinks; follow file symlinks safely
+                    if entry.is_dir(follow_symlinks=True):
+                        continue
+                    if entry.is_file(follow_symlinks=True):
+                        yield ("file", entry.path, True)
+                elif entry.is_dir(follow_symlinks=False):
+                    subdirs.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    yield ("file", entry.path, True)
+            except OSError:
+                # Broken symlink, symlink loop (ELOOP), or vanished entry
+                continue
+
+        # Push in reverse sorted order so stack.pop() visits in ascending order
+        for subdir in reversed(subdirs):
+            stack.append(subdir)
+
+
+def _iter_discovered_entries(
+    path: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
+) -> Iterator[Tuple[str, str, Union[bool, str]]]:
+    """
+    Discover files (and unreadable directory errors) across paths/dirs/globs.
+
+    Yields:
+        ("file", file_path, from_walk_bool)
+        ("error", dir_path, error_message)
+    """
+    entries = [path] if isinstance(path, (str, os.PathLike)) else list(path)
+    for raw_entry in entries:
+        entry = os.fspath(raw_entry)
+        try:
+            os.lstat(entry)
+        except FileNotFoundError:
+            if glob.has_magic(entry):
+                for matched in sorted(glob.glob(entry, recursive=True)):
+                    try:
+                        mst = os.stat(matched)
+                    except OSError:
+                        continue
+                    if stat.S_ISDIR(mst.st_mode):
+                        yield from _walk_directory(matched)
+                    elif stat.S_ISREG(mst.st_mode):
+                        yield ("file", matched, True)
+                continue
+            raise ValueError(f"Path not found: {entry}")
+
+        # Entry exists (at least as a symlink); follow symlinks for explicit args
+        try:
+            st = os.stat(entry)
+        except FileNotFoundError:
+            raise ValueError(f"Broken symlink: {entry}")
+        except OSError:
+            raise
+
+        if stat.S_ISDIR(st.st_mode):
+            yield from _walk_directory(entry)
+        elif stat.S_ISREG(st.st_mode):
+            yield ("file", entry, False)
+        else:
+            raise ValueError(f"Not a regular file: {entry}")
+
+
+def _process_single_file(
+    file_path: str,
+    from_walk: bool,
+    compiled: CompiledSearch,
+    context_lines: int,
+) -> Optional[Dict]:
+    """Search one file, returning a result dict or None if it vanished mid-walk."""
+    try:
+        file_matches = _search_file_compiled(
+            file_path, compiled, context_lines=context_lines
+        )
+        return {"file": file_path, "matches": file_matches}
+    except FileNotFoundError:
+        if from_walk:
+            return None
+        return {"file": file_path, "error": f"File not found: {file_path}"}
+    except Exception as exc:
+        return {"file": file_path, "error": str(exc)}
+
+
+def _init_worker(
+    pattern_types: Tuple[str, ...],
+    text_pattern: Optional[str],
+    case_sensitive: bool,
+    whole_word: bool,
+    context_lines: int,
+) -> None:
+    global _WORKER_COMPILED, _WORKER_CONTEXT
+    _WORKER_COMPILED = compile_search(
+        pattern_types,
+        text_pattern=text_pattern,
+        case_sensitive=case_sensitive,
+        whole_word=whole_word,
+    )
+    _WORKER_CONTEXT = context_lines
+
+
+def _worker_search_batch(batch: List[Tuple[str, bool]]) -> List[Dict]:
+    assert _WORKER_COMPILED is not None
+    out: List[Dict] = []
+    for file_path, from_walk in batch:
+        res = _process_single_file(
+            file_path, from_walk, _WORKER_COMPILED, _WORKER_CONTEXT
+        )
+        if res is not None:
+            out.append(res)
+    return out
+
+
+def iter_search_files(
+    path: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
+    pattern_type: Union[str, Sequence[str]],
+    context_lines: int = 0,
+    text_pattern: Optional[str] = None,
+    case_sensitive: bool = False,
+    whole_word: bool = False,
+    workers: int = 1,
+) -> Iterator[Dict]:
+    """
+    Stream search results across files, directories, or glob patterns.
+
+    Compiles patterns once, walks directories lazily without following directory
+    symlinks, skips binary/special files, and optionally parallelizes across
+    worker processes when workers > 1.
+    """
+    if context_lines < 0:
+        raise ValueError("context_lines must be >= 0")
+    if workers < 1:
+        raise ValueError("workers must be >= 1")
+
+    compiled = compile_search(
+        pattern_type,
+        text_pattern=text_pattern,
+        case_sensitive=case_sensitive,
+        whole_word=whole_word,
+    )
+
+    if workers == 1:
+        for kind, item_path, meta in _iter_discovered_entries(path):
+            if kind == "error":
+                yield {"file": item_path, "error": str(meta)}
+                continue
+            res = _process_single_file(item_path, bool(meta), compiled, context_lines)
+            if res is not None:
+                yield res
+        return
+
+    # Parallel path: only spawn a process pool once we have more than one batch
+    # of files so single-file and small-directory searches pay zero spawn cost.
+    pending_batch: List[Tuple[str, bool]] = []
+    in_flight: Deque[concurrent.futures.Future[List[Dict]]] = deque()
+    max_in_flight = workers * 4
+    pool: Optional[concurrent.futures.ProcessPoolExecutor] = None
+
+    try:
+        for kind, item_path, meta in _iter_discovered_entries(path):
+            if kind == "error":
+                # Flush ordered results up to this point before yielding dir error
+                if pending_batch and pool is not None:
+                    in_flight.append(pool.submit(_worker_search_batch, pending_batch))
+                    pending_batch = []
+                while in_flight:
+                    yield from in_flight.popleft().result()
+                if pending_batch:
+                    for fp, fw in pending_batch:
+                        res = _process_single_file(fp, fw, compiled, context_lines)
+                        if res is not None:
+                            yield res
+                    pending_batch = []
+                yield {"file": item_path, "error": str(meta)}
+                continue
+
+            pending_batch.append((item_path, bool(meta)))
+            if len(pending_batch) >= _BATCH_SIZE:
+                if pool is None:
+                    pool = concurrent.futures.ProcessPoolExecutor(
+                        max_workers=workers,
+                        initializer=_init_worker,
+                        initargs=(
+                            compiled.pattern_types,
+                            compiled.text_pattern,
+                            compiled.case_sensitive,
+                            compiled.whole_word,
+                            context_lines,
+                        ),
+                    )
+                in_flight.append(pool.submit(_worker_search_batch, pending_batch))
+                pending_batch = []
+                while len(in_flight) >= max_in_flight:
+                    yield from in_flight.popleft().result()
+
+        if pending_batch:
+            if pool is not None:
+                in_flight.append(pool.submit(_worker_search_batch, pending_batch))
+            else:
+                for fp, fw in pending_batch:
+                    res = _process_single_file(fp, fw, compiled, context_lines)
+                    if res is not None:
+                        yield res
+
+        while in_flight:
+            yield from in_flight.popleft().result()
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+
 
 def search_files(
-    path: Union[str, List[str]],
+    path: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
     pattern_type: Union[str, List[str]],
     context_lines: int = 0,
     text_pattern: Optional[str] = None,
     case_sensitive: bool = False,
-    whole_word: bool = False
+    whole_word: bool = False,
+    workers: int = 1,
 ) -> List[Dict]:
     """
     Search multiple files or directories for patterns of the specified type(s).
-    
+
     Args:
-        path: File path, directory path, wildcard pattern, or list of paths
+        path: File path, directory path, wildcard pattern, or sequence of paths
         pattern_type: Type(s) of patterns to search for
         context_lines: Number of lines to include before and after each match
         text_pattern: Optional text to search for (for regular text search)
         case_sensitive: Whether text search should be case-sensitive
         whole_word: Whether to match whole words only for text search
-        
+        workers: Number of worker processes (default: 1)
+
     Returns:
         A list of dictionaries, one per file, containing file path and matches
     """
-    
-    file_paths = []
-    for entry in [path] if isinstance(path, str) else path:
-        if os.path.isdir(entry):
-            for root, dirs, files in os.walk(entry):
-                dirs.sort()
-                file_paths.extend(os.path.join(root, name) for name in sorted(files))
-        elif os.path.isfile(entry):
-            file_paths.append(entry)
-        elif glob.has_magic(entry):
-            file_paths.extend(sorted(glob.glob(entry)))
-        else:
-            raise ValueError(f"Path not found: {entry}")
-
-    # Process each file
-    results = []
-    for file_path in file_paths:
-        if os.path.isfile(file_path):
-            try:
-                matches = search_file(
-                    file_path, 
-                    pattern_type, 
-                    context_lines,
-                    text_pattern=text_pattern,
-                    case_sensitive=case_sensitive,
-                    whole_word=whole_word
-                )
-                results.append({
-                    "file": file_path,
-                    "matches": matches
-                })
-            except Exception as e:
-                # Skip files that can't be processed
-                results.append({
-                    "file": file_path,
-                    "error": str(e)
-                })
-    
-    return results
-
+    return list(
+        iter_search_files(
+            path,
+            pattern_type,
+            context_lines=context_lines,
+            text_pattern=text_pattern,
+            case_sensitive=case_sensitive,
+            whole_word=whole_word,
+            workers=workers,
+        )
+    )
