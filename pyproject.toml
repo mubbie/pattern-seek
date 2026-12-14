@@ -23,7 +23,6 @@ classifiers = [
 dependencies = [
     "click>=8.0.0", # CLI lib: https://click.palletsprojects.com/en/stable/
     "colorama>=0.4.4", # produce colored terminal text: https://pypi.org/project/colorama/
-    "regex>=2021.4.4", # handle regular expressions: https://pypi.org/project/regex/
 ]
 
 [project.optional-dependencies]

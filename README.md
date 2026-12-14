@@ -6,7 +6,12 @@ A command-line utility for searching text files using pattern recognition. Patte
 
 As the project evolves, I'll add more features, improve the code, tests, and documentation.
 
-Currently, it only supports plain text files/files that can be encoded in UTF-8. Other formats are currently not supported, and feedback on how to support is much welcome.
+## Supported files
+
+Search UTF-8 text, including CSV, logs, source code and Markdown. Each line is
+searched as text. CSV fields are not parsed individually. Convert PDFs, Word
+documents, spreadsheets and non-UTF-8 files to UTF-8 text before searching.
+A directory search includes nested files without following directory symlinks.
 
 ## Features
 
