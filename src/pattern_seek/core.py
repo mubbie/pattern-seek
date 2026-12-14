@@ -2,12 +2,16 @@ import codecs
 import concurrent.futures
 import glob
 import os
+import pickle
 import re
 import signal
 import stat
 import sys
+import zlib
 from collections import deque
 from typing import (
+    Any,
+    Callable,
     Deque,
     Dict,
     Iterator,
@@ -18,6 +22,7 @@ from typing import (
     Union,
 )
 
+from pattern_seek.output import format_file_entry
 from pattern_seek.patterns import (
     CompiledSearch,
     _match_chunk_text,
@@ -36,6 +41,9 @@ _WINDOW_CONTEXT_HEAD_CHARS = 4096
 _WINDOW_CONTEXT_MARGIN = 256
 _WINDOW_LOOKBEHIND_MARGIN = 16
 _BATCH_SIZE = 32
+_BATCH_MAX_BYTES = 4 * 1024 * 1024
+_PACK_COMPRESS_MIN_BYTES = 4096
+_FORMAT_COMPRESS_MIN_BYTES = 32768
 
 _EMAIL_LOCAL_BYTES = frozenset(
     b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._%+-"
@@ -57,6 +65,7 @@ _UTF8_MULTIBYTE_RE = re.compile(
 # Worker process state (initialized once per worker process when workers > 1)
 _WORKER_COMPILED: Optional[CompiledSearch] = None
 _WORKER_CONTEXT: int = 0
+_WORKER_COLORED: bool = True
 _ACTIVE_NOTICES: Optional[List[str]] = None
 
 
@@ -1225,12 +1234,14 @@ def search_file(
     return _search_file_compiled(file_path, compiled, context_lines=context_lines)
 
 
-def _walk_directory(root_dir: str) -> Iterator[Tuple[str, str, Union[bool, str]]]:
+def _walk_directory(
+    root_dir: str, include_size: bool = False
+) -> Iterator[Tuple[str, str, Union[bool, str], int]]:
     """
     Iteratively walk a directory using os.scandir without following dir symlinks.
 
-    Yields ("file", path, True) for discovered regular files (or symlinks to
-    regular files) and ("error", dir_path, message) for unreadable directories.
+    Yields ("file", path, True, size) for discovered regular files (or symlinks
+    to regular files) and ("error", dir_path, message, 0) for unreadable dirs.
     """
     # Stack holds directories to visit in deterministic DFS order
     stack: List[str] = [root_dir]
@@ -1243,7 +1254,7 @@ def _walk_directory(root_dir: str) -> Iterator[Tuple[str, str, Union[bool, str]]
             # Directory vanished mid-walk
             continue
         except OSError as exc:
-            yield ("error", current, str(exc))
+            yield ("error", current, str(exc), 0)
             continue
 
         entries.sort(key=lambda e: e.name)
@@ -1255,11 +1266,27 @@ def _walk_directory(root_dir: str) -> Iterator[Tuple[str, str, Union[bool, str]]
                     if entry.is_dir(follow_symlinks=True):
                         continue
                     if entry.is_file(follow_symlinks=True):
-                        yield ("file", entry.path, True)
+                        size = 0
+                        if include_size:
+                            try:
+                                size = entry.stat(follow_symlinks=True).st_size
+                            except FileNotFoundError:
+                                continue
+                            except OSError:
+                                size = 0
+                        yield ("file", entry.path, True, size)
                 elif entry.is_dir(follow_symlinks=False):
                     subdirs.append(entry.path)
                 elif entry.is_file(follow_symlinks=False):
-                    yield ("file", entry.path, True)
+                    size = 0
+                    if include_size:
+                        try:
+                            size = entry.stat(follow_symlinks=False).st_size
+                        except FileNotFoundError:
+                            continue
+                        except OSError:
+                            size = 0
+                    yield ("file", entry.path, True, size)
             except OSError:
                 # Broken symlink, symlink loop (ELOOP), or vanished entry
                 continue
@@ -1271,13 +1298,14 @@ def _walk_directory(root_dir: str) -> Iterator[Tuple[str, str, Union[bool, str]]
 
 def _iter_discovered_entries(
     path: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
-) -> Iterator[Tuple[str, str, Union[bool, str]]]:
+    include_size: bool = False,
+) -> Iterator[Tuple[str, str, Union[bool, str], int]]:
     """
     Discover files (and unreadable directory errors) across paths/dirs/globs.
 
     Yields:
-        ("file", file_path, from_walk_bool)
-        ("error", dir_path, error_message)
+        ("file", file_path, from_walk_bool, size_bytes)
+        ("error", dir_path, error_message, 0)
     """
     entries = [path] if isinstance(path, (str, os.PathLike)) else list(path)
     for raw_entry in entries:
@@ -1292,9 +1320,9 @@ def _iter_discovered_entries(
                     except OSError:
                         continue
                     if stat.S_ISDIR(mst.st_mode):
-                        yield from _walk_directory(matched)
+                        yield from _walk_directory(matched, include_size=include_size)
                     elif stat.S_ISREG(mst.st_mode):
-                        yield ("file", matched, True)
+                        yield ("file", matched, True, mst.st_size)
                 continue
             raise ValueError(f"Path not found: {entry}")
 
@@ -1307,9 +1335,9 @@ def _iter_discovered_entries(
             raise
 
         if stat.S_ISDIR(st.st_mode):
-            yield from _walk_directory(entry)
+            yield from _walk_directory(entry, include_size=include_size)
         elif stat.S_ISREG(st.st_mode):
-            yield ("file", entry, False)
+            yield ("file", entry, False, st.st_size)
         else:
             raise ValueError(f"Not a regular file: {entry}")
 
@@ -1347,8 +1375,9 @@ def _init_worker(
     case_sensitive: bool,
     whole_word: bool,
     context_lines: int,
+    colored: bool = True,
 ) -> None:
-    global _WORKER_COMPILED, _WORKER_CONTEXT
+    global _WORKER_COMPILED, _WORKER_CONTEXT, _WORKER_COLORED
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
     except (AttributeError, ValueError, OSError):
@@ -1360,6 +1389,7 @@ def _init_worker(
         whole_word=whole_word,
     )
     _WORKER_CONTEXT = context_lines
+    _WORKER_COLORED = colored
 
 
 def _shutdown_pool_immediately(
@@ -1416,27 +1446,319 @@ def _shutdown_pool_immediately(
 
 def _worker_search_batch(
     batch: List[Tuple[str, bool]],
-) -> List[Tuple[Optional[Dict], List[str]]]:
+) -> List[Tuple[int, str, Any, List[str]]]:
+    """Search a batch of files and pack per-file matches into compact bytes."""
     assert _WORKER_COMPILED is not None
-    out: List[Tuple[Optional[Dict], List[str]]] = []
+    out: List[Tuple[int, str, Any, List[str]]] = []
+    has_ctx = _WORKER_CONTEXT > 0
     for file_path, from_walk in batch:
         notices: List[str] = []
         res = _process_single_file(
             file_path, from_walk, _WORKER_COMPILED, _WORKER_CONTEXT, notices=notices
         )
-        if res is not None or notices:
-            out.append((res, notices))
+        if res is None:
+            if notices:
+                out.append((0, "", None, notices))
+            continue
+        if "error" in res:
+            out.append((1, res["file"], res["error"], notices))
+            continue
+        file_matches = res["matches"]
+        if not file_matches:
+            out.append((2, res["file"], None, notices))
+            continue
+        if has_ctx:
+            compact = [
+                (
+                    m["type"],
+                    m["match"],
+                    m["line"],
+                    m["start"],
+                    m["end"],
+                    m["context_line"],
+                    m["context_before"],
+                    m["context_after"],
+                )
+                for m in file_matches
+            ]
+        else:
+            compact = [
+                (m["type"], m["match"], m["line"], m["start"], m["end"])
+                for m in file_matches
+            ]
+        del file_matches, res
+        raw = pickle.dumps(compact, protocol=pickle.HIGHEST_PROTOCOL)
+        del compact
+        if len(raw) >= _PACK_COMPRESS_MIN_BYTES:
+            out.append((3, file_path, zlib.compress(raw, 1), notices))
+        else:
+            out.append((4, file_path, raw, notices))
+        del raw
     return out
 
 
-def _yield_batch_results(
-    batch_results: List[Tuple[Optional[Dict], List[str]]],
+def _yield_packed_batch(
+    batch_results: List[Tuple[int, str, Any, List[str]]],
+    has_context: bool,
 ) -> Iterator[Dict]:
-    for res, notices in batch_results:
+    """Emit notices and unpack one file's matches at a time."""
+    for tag, file_path, payload, notices in batch_results:
         if notices:
             _emit_notices(notices)
-        if res is not None:
-            yield res
+        if tag == 0:
+            continue
+        if tag == 1:
+            yield {"file": file_path, "error": payload}
+            continue
+        if tag == 2:
+            yield {"file": file_path, "matches": []}
+            continue
+        raw = zlib.decompress(payload) if tag == 3 else payload
+        compact = pickle.loads(raw)
+        del raw
+        if has_context:
+            matches = [
+                {
+                    "type": pt,
+                    "match": match,
+                    "start": start,
+                    "end": end,
+                    "line": line,
+                    "context_line": ctx_line,
+                    "context_before": ctx_before,
+                    "context_after": ctx_after,
+                }
+                for (
+                    pt,
+                    match,
+                    line,
+                    start,
+                    end,
+                    ctx_line,
+                    ctx_before,
+                    ctx_after,
+                ) in compact
+            ]
+        else:
+            matches = [
+                {
+                    "type": pt,
+                    "match": match,
+                    "start": start,
+                    "end": end,
+                    "line": line,
+                }
+                for pt, match, line, start, end in compact
+            ]
+        del compact
+        yield {"file": file_path, "matches": matches}
+
+
+def _worker_format_batch(
+    batch: List[Tuple[str, bool]],
+) -> List[Tuple[int, Any, List[str]]]:
+    """Search and format a batch of files in the worker, freeing match dicts early."""
+    assert _WORKER_COMPILED is not None
+    out: List[Tuple[int, Any, List[str]]] = []
+    for file_path, from_walk in batch:
+        notices: List[str] = []
+        res = _process_single_file(
+            file_path, from_walk, _WORKER_COMPILED, _WORKER_CONTEXT, notices=notices
+        )
+        if res is None:
+            if notices:
+                out.append((0, None, notices))
+            continue
+        if "error" in res:
+            out.append((1, format_file_entry(res, colored=_WORKER_COLORED), notices))
+            continue
+        if res["matches"]:
+            formatted = format_file_entry(res, colored=_WORKER_COLORED)
+            del res
+            if len(formatted) >= _FORMAT_COMPRESS_MIN_BYTES:
+                raw = formatted.encode("utf-8", errors="surrogateescape")
+                del formatted
+                out.append((2, zlib.compress(raw, 1), notices))
+                del raw
+            else:
+                out.append((3, formatted, notices))
+            continue
+        if notices:
+            out.append((0, None, notices))
+    return out
+
+
+def _yield_formatted_batch(
+    batch_results: List[Tuple[int, Any, List[str]]],
+) -> Iterator[Tuple[str, str]]:
+    """Emit notices and yield pre-formatted CLI entries one file at a time."""
+    for tag, payload, notices in batch_results:
+        if notices:
+            _emit_notices(notices)
+        if tag == 0:
+            continue
+        if tag == 1:
+            yield ("error", payload)
+        elif tag == 2:
+            yield (
+                "match",
+                zlib.decompress(payload).decode("utf-8", errors="surrogateescape"),
+            )
+        else:
+            yield ("match", payload)
+
+
+def _run_parallel_batches(
+    path: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
+    compiled: CompiledSearch,
+    context_lines: int,
+    workers: int,
+    worker_fn: Callable[[List[Tuple[str, bool]]], Any],
+    unpack_fn: Callable[[Any], Iterator[Any]],
+    local_file_fn: Callable[[str, bool], Iterator[Any]],
+    dir_error_fn: Callable[[str, str], Any],
+    colored: bool = True,
+) -> Iterator[Any]:
+    """
+    Dispatch size-bounded batches to a lazily spawned process pool with bounded
+    in-flight futures and eager head-of-queue draining.
+    """
+    pending_batch: List[Tuple[str, bool]] = []
+    pending_bytes = 0
+    deferred_first_batch: Optional[List[Tuple[str, bool]]] = None
+    in_flight: Deque[concurrent.futures.Future] = deque()
+    max_in_flight = workers * 2
+    pool: Optional[concurrent.futures.ProcessPoolExecutor] = None
+    interrupted = False
+
+    def _ensure_pool() -> concurrent.futures.ProcessPoolExecutor:
+        nonlocal pool
+        if pool is None:
+            pool = concurrent.futures.ProcessPoolExecutor(
+                max_workers=workers,
+                initializer=_init_worker,
+                initargs=(
+                    compiled.pattern_types,
+                    compiled.text_pattern,
+                    compiled.case_sensitive,
+                    compiled.whole_word,
+                    context_lines,
+                    colored,
+                ),
+            )
+        return pool
+
+    def _submit(batch: List[Tuple[str, bool]]) -> None:
+        in_flight.append(_ensure_pool().submit(worker_fn, batch))
+
+    def _drain_ready() -> Iterator[Any]:
+        while in_flight and in_flight[0].done():
+            fut = in_flight.popleft()
+            raw = fut.result()
+            del fut
+            yield from unpack_fn(raw)
+
+    def _wait_for_slot() -> Iterator[Any]:
+        while len(in_flight) >= max_in_flight:
+            fut = in_flight.popleft()
+            raw = fut.result()
+            del fut
+            yield from unpack_fn(raw)
+        yield from _drain_ready()
+
+    def _flush_pending() -> Iterator[Any]:
+        nonlocal pending_batch, pending_bytes, deferred_first_batch
+        if not pending_batch:
+            return
+        batch = pending_batch
+        pending_batch = []
+        pending_bytes = 0
+        if pool is None and deferred_first_batch is None:
+            # Hold the first full batch until at least one more file arrives so
+            # single-file searches never pay process-pool startup cost.
+            deferred_first_batch = batch
+            return
+        if deferred_first_batch is not None:
+            _submit(deferred_first_batch)
+            deferred_first_batch = None
+        _submit(batch)
+        yield from _wait_for_slot()
+
+    try:
+        for kind, item_path, meta, size in _iter_discovered_entries(
+            path, include_size=True
+        ):
+            if kind == "error":
+                # Flush ordered results up to this point before yielding dir error
+                if pool is not None:
+                    if deferred_first_batch is not None:
+                        _submit(deferred_first_batch)
+                        deferred_first_batch = None
+                    if pending_batch:
+                        _submit(pending_batch)
+                        pending_batch = []
+                        pending_bytes = 0
+                    while in_flight:
+                        fut = in_flight.popleft()
+                        raw = fut.result()
+                        del fut
+                        yield from unpack_fn(raw)
+                else:
+                    if deferred_first_batch is not None:
+                        for fp, fw in deferred_first_batch:
+                            yield from local_file_fn(fp, fw)
+                        deferred_first_batch = None
+                    if pending_batch:
+                        for fp, fw in pending_batch:
+                            yield from local_file_fn(fp, fw)
+                        pending_batch = []
+                        pending_bytes = 0
+                yield dir_error_fn(item_path, str(meta))
+                continue
+
+            if pending_batch and (
+                len(pending_batch) >= _BATCH_SIZE
+                or pending_bytes + size > _BATCH_MAX_BYTES
+            ):
+                yield from _flush_pending()
+
+            pending_batch.append((item_path, bool(meta)))
+            pending_bytes += size
+
+            if len(pending_batch) >= _BATCH_SIZE or pending_bytes >= _BATCH_MAX_BYTES:
+                yield from _flush_pending()
+
+        if deferred_first_batch is not None:
+            if pending_batch:
+                _submit(deferred_first_batch)
+                deferred_first_batch = None
+                _submit(pending_batch)
+                pending_batch = []
+            else:
+                for fp, fw in deferred_first_batch:
+                    yield from local_file_fn(fp, fw)
+                deferred_first_batch = None
+        elif pending_batch:
+            if pool is not None:
+                _submit(pending_batch)
+            else:
+                for fp, fw in pending_batch:
+                    yield from local_file_fn(fp, fw)
+
+        while in_flight:
+            fut = in_flight.popleft()
+            raw = fut.result()
+            del fut
+            yield from unpack_fn(raw)
+    except BaseException:
+        interrupted = True
+        raise
+    finally:
+        if pool is not None:
+            if interrupted:
+                _shutdown_pool_immediately(pool)
+            else:
+                pool.shutdown(wait=True)
 
 
 def iter_search_files(
@@ -1468,7 +1790,9 @@ def iter_search_files(
     )
 
     if workers == 1:
-        for kind, item_path, meta in _iter_discovered_entries(path):
+        for kind, item_path, meta, _ in _iter_discovered_entries(
+            path, include_size=False
+        ):
             if kind == "error":
                 yield {"file": item_path, "error": str(meta)}
                 continue
@@ -1477,73 +1801,91 @@ def iter_search_files(
                 yield res
         return
 
-    # Parallel path: only spawn a process pool once we have more than one batch
-    # of files so single-file and small-directory searches pay zero spawn cost.
-    pending_batch: List[Tuple[str, bool]] = []
-    in_flight: Deque[
-        concurrent.futures.Future[List[Tuple[Optional[Dict], List[str]]]]
-    ] = deque()
-    max_in_flight = workers * 4
-    pool: Optional[concurrent.futures.ProcessPoolExecutor] = None
-    interrupted = False
+    has_context = context_lines > 0
 
-    try:
-        for kind, item_path, meta in _iter_discovered_entries(path):
+    def _local_file(fp: str, fw: bool) -> Iterator[Dict]:
+        res = _process_single_file(fp, fw, compiled, context_lines)
+        if res is not None:
+            yield res
+
+    yield from _run_parallel_batches(
+        path,
+        compiled,
+        context_lines,
+        workers,
+        worker_fn=_worker_search_batch,
+        unpack_fn=lambda batch: _yield_packed_batch(batch, has_context),
+        local_file_fn=_local_file,
+        dir_error_fn=lambda p, msg: {"file": p, "error": msg},
+    )
+
+
+def _iter_formatted_files(
+    path: Union[str, os.PathLike, Sequence[Union[str, os.PathLike]]],
+    pattern_type: Union[str, Sequence[str]],
+    context_lines: int = 0,
+    text_pattern: Optional[str] = None,
+    case_sensitive: bool = False,
+    whole_word: bool = False,
+    workers: int = 1,
+    colored: bool = True,
+) -> Iterator[Tuple[str, str]]:
+    """
+    Stream pre-formatted CLI output entries ("match" or "error", text).
+
+    When workers > 1, formats each file inside the worker process and frees its
+    match dicts immediately so parent RSS stays small even on dense corpora.
+    """
+    if context_lines < 0:
+        raise ValueError("context_lines must be >= 0")
+    if workers < 1:
+        raise ValueError("workers must be >= 1")
+
+    compiled = compile_search(
+        pattern_type,
+        text_pattern=text_pattern,
+        case_sensitive=case_sensitive,
+        whole_word=whole_word,
+    )
+
+    def _local_file(fp: str, fw: bool) -> Iterator[Tuple[str, str]]:
+        res = _process_single_file(fp, fw, compiled, context_lines)
+        if res is None:
+            return
+        if "error" in res:
+            yield ("error", format_file_entry(res, colored=colored))
+        elif res["matches"]:
+            yield ("match", format_file_entry(res, colored=colored))
+
+    if workers == 1:
+        for kind, item_path, meta, _ in _iter_discovered_entries(
+            path, include_size=False
+        ):
             if kind == "error":
-                # Flush ordered results up to this point before yielding dir error
-                if pending_batch and pool is not None:
-                    in_flight.append(pool.submit(_worker_search_batch, pending_batch))
-                    pending_batch = []
-                while in_flight:
-                    yield from _yield_batch_results(in_flight.popleft().result())
-                if pending_batch:
-                    for fp, fw in pending_batch:
-                        res = _process_single_file(fp, fw, compiled, context_lines)
-                        if res is not None:
-                            yield res
-                    pending_batch = []
-                yield {"file": item_path, "error": str(meta)}
+                yield (
+                    "error",
+                    format_file_entry(
+                        {"file": item_path, "error": str(meta)}, colored=colored
+                    ),
+                )
                 continue
+            yield from _local_file(item_path, bool(meta))
+        return
 
-            pending_batch.append((item_path, bool(meta)))
-            if len(pending_batch) >= _BATCH_SIZE:
-                if pool is None:
-                    pool = concurrent.futures.ProcessPoolExecutor(
-                        max_workers=workers,
-                        initializer=_init_worker,
-                        initargs=(
-                            compiled.pattern_types,
-                            compiled.text_pattern,
-                            compiled.case_sensitive,
-                            compiled.whole_word,
-                            context_lines,
-                        ),
-                    )
-                in_flight.append(pool.submit(_worker_search_batch, pending_batch))
-                pending_batch = []
-                while len(in_flight) >= max_in_flight:
-                    yield from _yield_batch_results(in_flight.popleft().result())
-
-        if pending_batch:
-            if pool is not None:
-                in_flight.append(pool.submit(_worker_search_batch, pending_batch))
-            else:
-                for fp, fw in pending_batch:
-                    res = _process_single_file(fp, fw, compiled, context_lines)
-                    if res is not None:
-                        yield res
-
-        while in_flight:
-            yield from _yield_batch_results(in_flight.popleft().result())
-    except BaseException:
-        interrupted = True
-        raise
-    finally:
-        if pool is not None:
-            if interrupted:
-                _shutdown_pool_immediately(pool)
-            else:
-                pool.shutdown(wait=True)
+    yield from _run_parallel_batches(
+        path,
+        compiled,
+        context_lines,
+        workers,
+        worker_fn=_worker_format_batch,
+        unpack_fn=_yield_formatted_batch,
+        local_file_fn=_local_file,
+        dir_error_fn=lambda p, msg: (
+            "error",
+            format_file_entry({"file": p, "error": msg}, colored=colored),
+        ),
+        colored=colored,
+    )
 
 
 def search_files(

@@ -5,8 +5,7 @@ from typing import Optional, Tuple
 
 import click
 
-from pattern_seek.core import iter_search_files
-from pattern_seek.output import format_file_entry
+from pattern_seek.core import _iter_formatted_files
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
@@ -96,7 +95,7 @@ def main(
     try:
         for path in paths:
             try:
-                for file_entry in iter_search_files(
+                for kind, formatted in _iter_formatted_files(
                     path,
                     pattern_types,
                     context_lines=context,
@@ -104,13 +103,13 @@ def main(
                     case_sensitive=case_sensitive,
                     whole_word=whole_word,
                     workers=workers,
+                    colored=colored,
                 ):
-                    if "error" in file_entry:
+                    if kind == "error":
                         failed = True
-                        click.echo(format_file_entry(file_entry, colored=colored))
-                    elif file_entry.get("matches"):
+                    else:
                         has_matches = True
-                        click.echo(format_file_entry(file_entry, colored=colored))
+                    click.echo(formatted)
             except BrokenPipeError:
                 raise
             except (OSError, ValueError) as exc:

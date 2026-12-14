@@ -671,6 +671,62 @@ def test_parallel_workers_matches_single_worker(tmp_path: Path):
     assert bad_j.exit_code == 2
 
 
+def test_parallel_size_based_batching_and_cli_parity(tmp_path: Path, monkeypatch):
+    import concurrent.futures
+
+    # 4 files > 4 MiB each: count is < _BATCH_SIZE (32), so only size-based
+    # batching puts each big file in its own 1-file batch for parallel workers.
+    big_dir = tmp_path / "big_only"
+    big_dir.mkdir()
+    pad = ("ordinary log line without matches\n" * 130000).encode("utf-8")
+    assert len(pad) > 4 * 1024 * 1024
+    for i in range(4):
+        (big_dir / f"big_{i}.log").write_bytes(
+            pad + f"contact user{i}@example.com\n".encode("utf-8")
+        )
+
+    submitted_batches = []
+    real_submit = concurrent.futures.ProcessPoolExecutor.submit
+
+    def spy_submit(self, fn, batch, *args, **kwargs):
+        submitted_batches.append(list(batch))
+        return real_submit(self, fn, batch, *args, **kwargs)
+
+    monkeypatch.setattr(concurrent.futures.ProcessPoolExecutor, "submit", spy_submit)
+
+    seq = search_files(big_dir, "email", context_lines=1, workers=1)
+    par = search_files(big_dir, "email", context_lines=1, workers=2)
+    assert par == seq
+    assert len(submitted_batches) == 4
+    assert all(len(b) == 1 for b in submitted_batches)
+
+    # A single large file should not spawn a worker pool at all.
+    submitted_batches.clear()
+    single_res = search_files(big_dir / "big_0.log", "email", workers=4)
+    assert len(single_res) == 1 and len(single_res[0]["matches"]) == 1
+    assert submitted_batches == []
+
+    # CLI -j 1 and -j 2 output must be identical across colored and plain modes,
+    # including context lines and binary-skip notices.
+    mix_dir = tmp_path / "mix"
+    mix_dir.mkdir()
+    (mix_dir / "bin.dat").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00IHDR\x00")
+    for i in range(4):
+        (mix_dir / f"m_{i}.log").write_bytes(
+            pad + f"before\ncontact mix{i}@example.com\nafter\n".encode("utf-8")
+        )
+    runner = CliRunner()
+    for extra in (["--no-color"], []):
+        r1 = runner.invoke(
+            main, [*extra, "-p", "email", "-C", "1", "-j", "1", str(mix_dir)]
+        )
+        r2 = runner.invoke(
+            main, [*extra, "-p", "email", "-C", "1", "-j", "2", str(mix_dir)]
+        )
+        assert r1.exit_code == 0 and r2.exit_code == 0
+        assert r2.output == r1.output
+
+
 def test_cli_no_matches(tmp_path: Path):
     empty = tmp_path / "plain.txt"
     empty.write_text("nothing here\n", encoding="utf-8")
